@@ -33,6 +33,7 @@ class Visualizer:
     """Debug overlay renderer for the DMS pipeline with vectorized batch drawing."""
 
     OVERLAY_MODES = ("off", "regions", "full", "solid")
+    HUD_MODES = ("dashboard", "clean", "debug")
 
     def __init__(
         self,
@@ -45,6 +46,7 @@ class Visualizer:
         enabled_solid_parts: Optional[List[str]] = None,
         show_roi_box: bool = False,
         stabilize_display: bool = False,
+        hud_mode: str = "dashboard",
     ):
         """Initialize HUD visualizer.
 
@@ -79,6 +81,8 @@ class Visualizer:
         self.solid_alpha = float(solid_alpha)
         self.show_roi_box: bool = bool(show_roi_box)
         self.stabilize_display: bool = bool(stabilize_display)
+        self.hud_mode: str = hud_mode if hud_mode in self.HUD_MODES else "dashboard"
+        self._dashboard_canvas: Optional[np.ndarray] = None
         self._stab_anchor_x: Optional[float] = None
         self._stab_anchor_y: Optional[float] = None
         self._stab_cum_dx: float = 0.0
@@ -243,6 +247,12 @@ class Visualizer:
         self.overlay_mode = modes[idx]
         return self.overlay_mode
 
+    def cycle_hud_mode(self) -> str:
+        """Cycle HUD layout: dashboard -> clean -> debug -> dashboard."""
+        idx = self.HUD_MODES.index(self.hud_mode) if self.hud_mode in self.HUD_MODES else 0
+        self.hud_mode = self.HUD_MODES[(idx + 1) % len(self.HUD_MODES)]
+        return self.hud_mode
+
     def cycle_mesh_mode(self) -> str:
         """Alias for cycle_overlay_mode for backwards compatibility."""
         return self.cycle_overlay_mode()
@@ -322,6 +332,9 @@ class Visualizer:
             self._stab_anchor_y = None
             self._stab_cum_dx = 0.0
             self._stab_cum_dy = 0.0
+            return True
+        elif key in (ord('d'), ord('D')):
+            self.cycle_hud_mode()
             return True
         return False
 
@@ -756,12 +769,13 @@ class Visualizer:
     def _draw_text_panel(self, frame: np.ndarray, features, cam_fps: Optional[float] = None) -> None:
         """Draw feature values and overlay timing as HUD text panel."""
         h, w = frame.shape[:2]
-        y_offset = 25
-        x = 10
+        compact = (w < 960 or h < 600)
+        y_offset = 66 if compact else 25
+        x = 8 if compact else 10
         font = cv2.FONT_HERSHEY_SIMPLEX
-        scale = 0.52
+        scale = 0.37 if compact else 0.48
+        line_height = 15 if compact else 20
         color = (255, 255, 255)
-        bg_color = (0, 0, 0)
         thickness = 1
 
         mode_label = self.overlay_mode.upper()
@@ -823,19 +837,471 @@ class Visualizer:
                 lines.append("[GUARD] HIGHWAY FIXATION EXEMPT")
 
         if lines:
-            line_height = 22
             raw_texts = [item[0] if isinstance(item, tuple) else item for item in lines]
             max_tw = max(cv2.getTextSize(text, font, scale, thickness)[0][0] for text in raw_texts)
+            max_lines = max(1, (h - y_offset - 6) // line_height + 1)
+            visible_lines = lines[:max_lines]
             box_x1 = max(0, x - 4)
-            box_y1 = max(0, y_offset - 16)
-            box_x2 = min(frame.shape[1], x + max_tw + 6)
-            box_y2 = min(frame.shape[0], y_offset + (len(lines) - 1) * line_height + 6)
-            cv2.rectangle(frame, (box_x1, box_y1), (box_x2, box_y2), bg_color, -1)
+            box_y1 = max(0, y_offset - (12 if compact else 16))
+            box_x2 = min(w, x + max_tw + 6)
+            box_y2 = min(h, y_offset + (len(visible_lines) - 1) * line_height + 6)
+            if box_x2 > box_x1 and box_y2 > box_y1:
+                panel_roi = frame[box_y1:box_y2, box_x1:box_x2]
+                dark_panel = np.full_like(panel_roi, (18, 20, 24))
+                cv2.addWeighted(dark_panel, 0.68, panel_roi, 0.32, 0, dst=panel_roi)
 
-            for i, item in enumerate(lines):
+            for i, item in enumerate(visible_lines):
                 if isinstance(item, tuple):
                     text, line_color = item
                 else:
                     text, line_color = item, color
                 y = y_offset + i * line_height
                 cv2.putText(frame, text, (x, y), font, scale, line_color, thickness, cv2.LINE_AA)
+
+    @staticmethod
+    def _draw_progress_bar(
+        canvas: np.ndarray,
+        x: int,
+        y: int,
+        width: int,
+        height: int,
+        fraction: float,
+        fill_color: Tuple[int, int, int],
+        track_color: Tuple[int, int, int] = (46, 48, 54),
+    ) -> None:
+        """Draw a clean flat progress bar with subtle border."""
+        frac = float(np.clip(fraction, 0.0, 1.0))
+        cv2.rectangle(canvas, (x, y), (x + width, y + height), track_color, -1)
+        fill_w = int(round(width * frac))
+        if fill_w > 0:
+            cv2.rectangle(canvas, (x, y), (x + fill_w, y + height), fill_color, -1)
+        cv2.rectangle(canvas, (x, y), (x + width, y + height), (72, 76, 84), 1)
+
+    @staticmethod
+    def _risk_color(pct: float) -> Tuple[int, int, int]:
+        """Return BGR color for a 0-100 risk percentage."""
+        if pct >= 55.0:
+            return (60, 70, 235)     # Red
+        if pct >= 25.0:
+            return (0, 175, 255)     # Amber
+        return (80, 210, 90)         # Green
+
+    def _draw_bottom_strip(
+        self,
+        frame: np.ndarray,
+        features=None,
+        assessment=None,
+        bayesian_state=None,
+        hil_connected: bool = False,
+    ) -> None:
+        """Draw a slim, non-intrusive translucent footer strip along the bottom edge of the camera pane."""
+        h, w = frame.shape[:2]
+        if w < 240 or h < 120:
+            return
+        strip_h = 24 if h < 600 else 28
+        y1 = max(0, h - strip_h - 3)
+        y2 = h - 3
+        x1, x2 = 3, w - 3
+        roi = frame[y1:y2, x1:x2]
+        bg = np.full_like(roi, (20, 22, 26))
+        cv2.addWeighted(bg, 0.72, roi, 0.28, 0, dst=roi)
+
+        # Urgent alert flash takes priority on the left; otherwise show compact hotkey hint
+        alerts: List[Tuple[str, Tuple[int, int, int]]] = []
+        if bayesian_state is not None and getattr(bayesian_state, "lockout_confirmed", False):
+            alerts.append(("LOCKOUT ARMED [u:Reset]", (60, 70, 255)))
+        if features is not None:
+            if getattr(features, "microsleep_detected", False):
+                alerts.append(("MICROSLEEP", (60, 70, 255)))
+            if getattr(features, "voice_slurred_detected", False):
+                alerts.append(("SLURRED SPEECH", (0, 140, 255)))
+            if getattr(features, "imu_gated", False):
+                alerts.append(("IMU SHOCK", (0, 165, 255)))
+            if getattr(features, "yawn_detected", False):
+                alerts.append(("YAWN", (0, 210, 255)))
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        f_scale = 0.36 if w < 900 else 0.42
+        ty = y1 + (16 if h < 600 else 19)
+
+        if alerts:
+            cx = x1 + 8
+            for text, col in alerts[:3]:
+                tw = cv2.getTextSize(text, font, f_scale, 1)[0][0]
+                if cx + tw + 14 > x2:
+                    break
+                cv2.rectangle(frame, (cx - 4, y1 + 3), (cx + tw + 6, y2 - 3), col, -1)
+                cv2.putText(frame, text, (cx + 1, ty), font, f_scale, (15, 15, 15), 1, cv2.LINE_AA)
+                cx += tw + 14
+        else:
+            hint = "[d] View  [v] Mesh  [s] Stab  [r] ROI  [u] Reset"
+            if w < 520:
+                hint = "[d] View  [v] Mesh  [s] Stab  [u] Reset"
+            cv2.putText(frame, hint, (x1 + 8, ty), font, f_scale, (195, 202, 212), 1, cv2.LINE_AA)
+
+        # Right-aligned HUD mode pill
+        mode_tag = f"{self.hud_mode.upper()}"
+        tw = cv2.getTextSize(mode_tag, font, f_scale, 1)[0][0]
+        cv2.putText(frame, mode_tag, (x2 - tw - 8, ty), font, f_scale, (140, 215, 255), 1, cv2.LINE_AA)
+
+    def _draw_cockpit_sidebar(
+        self,
+        canvas: np.ndarray,
+        cam_w: int,
+        features=None,
+        assessment=None,
+        bayesian_state=None,
+        calibration_progress: Optional[float] = None,
+        cam_fps: Optional[float] = None,
+        hil_connected: bool = False,
+    ) -> None:
+        """Render clean, judge-readable automotive cockpit telemetry in the right sidebar."""
+        h, total_w = canvas.shape[:2]
+        sidebar_w = total_w - cam_w
+        if sidebar_w < 200 or h < 240:
+            return
+
+        compact = h < 600
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        pad = 10 if compact else 14
+        sx = cam_w + pad
+        sw = sidebar_w - 2 * pad
+
+        # Dark slate cockpit background & crisp vertical divider
+        canvas[:, cam_w:] = (24, 22, 18)
+        cv2.line(canvas, (cam_w, 0), (cam_w, h), (62, 66, 74), 1)
+
+        # ── 1. Driver Status Header Card ──
+        state_raw = getattr(assessment, "classification", "SOBER") if assessment is not None else "SOBER"
+        locked = bool(getattr(bayesian_state, "lockout_confirmed", False)) if bayesian_state is not None else False
+        risk = float(getattr(assessment, "risk_score", 0.0)) if assessment is not None else 0.0
+        ml_active = bool(getattr(assessment, "ml_model_active", False)) if assessment is not None else False
+        ml_prob = getattr(assessment, "ml_probability", None) if assessment is not None else None
+
+        if locked:
+            state_label = "LOCKOUT ARMED"
+            accent = (55, 60, 240)
+        elif state_raw == "HIGH_RISK_INTOXICATED":
+            state_label = "HIGH RISK"
+            accent = (55, 65, 235)
+        elif state_raw == "MILD_IMPAIRMENT":
+            state_label = "MILD WARNING"
+            accent = (0, 170, 255)
+        elif state_raw == "INSUFFICIENT_DATA":
+            state_label = "GATED / HOLD"
+            accent = (140, 145, 155)
+        else:
+            state_label = "SOBER"
+            accent = (80, 210, 90)
+
+        y = pad
+        hdr_h = 92 if compact else 118
+        cv2.rectangle(canvas, (sx, y), (sx + sw, y + hdr_h), (34, 33, 29), -1)
+        cv2.rectangle(canvas, (sx, y), (sx + sw, y + 5), accent, -1)
+        cv2.rectangle(canvas, (sx, y), (sx + sw, y + hdr_h), (58, 62, 70), 1)
+
+        cv2.putText(canvas, "DRIVER STATUS", (sx + 10, y + (19 if compact else 22)),
+                    font, 0.34 if compact else 0.38, (155, 162, 174), 1, cv2.LINE_AA)
+        cv2.putText(canvas, state_label, (sx + 10, y + (41 if compact else 49)),
+                    font, 0.62 if compact else 0.74, accent, 2, cv2.LINE_AA)
+
+        # Risk & ML readout on right of header
+        risk_str = f"Risk {risk:.0f}%"
+        rtw = cv2.getTextSize(risk_str, font, 0.44 if compact else 0.50, 1)[0][0]
+        cv2.putText(canvas, risk_str, (sx + sw - rtw - 10, y + (36 if compact else 42)),
+                    font, 0.44 if compact else 0.50, (240, 244, 248), 1, cv2.LINE_AA)
+        if ml_active and ml_prob is not None:
+            ml_str = f"ML {ml_prob:.0f}%"
+            mtw = cv2.getTextSize(ml_str, font, 0.34 if compact else 0.38, 1)[0][0]
+            cv2.putText(canvas, ml_str, (sx + sw - mtw - 10, y + (52 if compact else 60)),
+                        font, 0.34 if compact else 0.38, (170, 180, 195), 1, cv2.LINE_AA)
+
+        # Overall Risk Progress Bar
+        bar_y1 = y + (57 if compact else 68)
+        self._draw_progress_bar(canvas, sx + 10, bar_y1, sw - 20, 8 if compact else 10, risk / 100.0, accent)
+
+        # Bayesian confidence & calibration line
+        post_p = float(getattr(bayesian_state, "posterior_probability", 0.0)) * 100.0 if bayesian_state is not None else 0.0
+        sust_s = float(getattr(bayesian_state, "sustained_high_confidence_s", 0.0)) if bayesian_state is not None else 0.0
+        cal_pct = float(calibration_progress if calibration_progress is not None else 1.0) * 100.0
+        bayes_txt = f"Safety Lock: {post_p:.0f}% ({sust_s:.1f}s/15s)"
+        cal_txt = "Calib: OK" if cal_pct >= 99.5 else f"Calib: {cal_pct:.0f}%"
+        sub_y = y + (81 if compact else 104)
+        cv2.putText(canvas, bayes_txt, (sx + 10, sub_y), font, 0.34 if compact else 0.38, (195, 202, 212), 1, cv2.LINE_AA)
+        ctw = cv2.getTextSize(cal_txt, font, 0.34 if compact else 0.38, 1)[0][0]
+        cal_col = (80, 210, 90) if cal_pct >= 99.5 else (0, 200, 255)
+        cv2.putText(canvas, cal_txt, (sx + sw - ctw - 10, sub_y), font, 0.34 if compact else 0.38, cal_col, 1, cv2.LINE_AA)
+
+        y += hdr_h + (8 if compact else 12)
+
+        # ── 2. Four Judge-Friendly Visual Metric Cards ──
+        card_h = 58 if compact else 82
+        card_gap = 7 if compact else 10
+
+        ear = float(getattr(features, "ear_avg", 0.0)) if features is not None else 0.0
+        perclos = float(getattr(features, "perclos", 0.0)) * 100.0 if features is not None else 0.0
+        blink_up = float(getattr(features, "blink_opening_velocity", 0.0)) if features is not None else 0.0
+        blink_tag = "Sluggish" if (0.05 < blink_up < 1.50) else ("Normal" if blink_up >= 1.50 else "Tracking")
+
+        yaw = float(getattr(features, "head_yaw", 0.0)) if features is not None else 0.0
+        pitch = float(getattr(features, "head_pitch", 0.0)) if features is not None else 0.0
+        roll = float(getattr(features, "head_roll", 0.0)) if features is not None else 0.0
+        gaze_disp = float(getattr(features, "gaze_yaw_dispersion", 0.0)) if features is not None else 0.0
+        gaze_tag = "Tunneled" if (features is not None and 0.0 < gaze_disp < 0.06) else "Scanning"
+        gaze_bar = float(np.clip(gaze_disp / 0.16, 0.0, 1.0))
+
+        # Voice human-readable state
+        v_score = float(getattr(features, "voice_impairment_score", 0.0)) if features is not None else 0.0
+        if features is not None and getattr(features, "audio_valid", False):
+            v_slurred = bool(getattr(features, "voice_slurred_detected", False))
+            v_label = f"SLURRED ({v_score:.0f}%)" if v_slurred else f"CLEAR ({v_score:.0f}%)"
+            v_col = (55, 65, 235) if v_slurred else (80, 210, 90)
+            v_frac = v_score / 100.0
+        elif features is not None and getattr(features, "voice_vad_active", False):
+            v_label = "LIP-GATE IGNORED"
+            v_col = (0, 200, 255)
+            v_frac = 0.0
+        elif features is not None and getattr(features, "mic_active", False):
+            v_label = "LISTENING (QUIET)"
+            v_col = (165, 172, 182)
+            v_frac = 0.0
+        else:
+            v_label = "MIC OFFLINE"
+            v_col = (120, 125, 135)
+            v_frac = 0.0
+
+        m_mask = float(getattr(features, "masking_divergence_score", 0.0)) if features is not None else 0.0
+        rppg_bpm = float(getattr(features, "rppg_pulse_bpm", 0.0)) if features is not None else 0.0
+        vib = float(getattr(features, "vibration_score", 0.0)) if features is not None else 0.0
+        pulse_txt = f"{rppg_bpm:.0f} BPM" if rppg_bpm >= 40.0 else "Locking..."
+        vib_txt = "Rough" if vib >= 0.35 else "Smooth"
+
+        cards = [
+            (
+                "EYES & FATIGUE",
+                f"PERCLOS {perclos:.0f}%",
+                min(1.0, perclos / 30.0),
+                self._risk_color(perclos * 3.0),
+                f"Openness: {ear:.2f}  |  Blink: {blink_tag}",
+            ),
+            (
+                "HEAD & ATTENTION",
+                gaze_tag,
+                gaze_bar,
+                (0, 175, 255) if gaze_tag == "Tunneled" else (80, 210, 90),
+                f"Yaw:{yaw:+.0f}  Pitch:{pitch:+.0f}  Roll:{roll:+.0f}",
+            ),
+            (
+                "VOICE & SPEECH",
+                v_label,
+                v_frac,
+                v_col,
+                f"Mic Level: {getattr(features, 'audio_rms', 0.0) * 1000.0:.1f}  |  AV-Lip Gate",
+            ),
+            (
+                "ANTI-MASKING & VITALS",
+                f"Mask {m_mask:.0f}%",
+                m_mask / 100.0,
+                self._risk_color(m_mask),
+                f"Pulse: {pulse_txt}  |  Road: {vib_txt}",
+            ),
+        ]
+
+        for title, badge, frac, col, detail in cards:
+            if y + card_h > h - 44:
+                break
+            cv2.rectangle(canvas, (sx, y), (sx + sw, y + card_h), (32, 31, 27), -1)
+            cv2.rectangle(canvas, (sx, y), (sx + sw, y + card_h), (52, 56, 64), 1)
+            cv2.putText(canvas, title, (sx + 9, y + (16 if compact else 20)),
+                        font, 0.34 if compact else 0.38, (158, 166, 178), 1, cv2.LINE_AA)
+            btw = cv2.getTextSize(badge, font, 0.36 if compact else 0.42, 1)[0][0]
+            cv2.putText(canvas, badge, (sx + sw - btw - 9, y + (16 if compact else 20)),
+                        font, 0.36 if compact else 0.42, col, 1, cv2.LINE_AA)
+            self._draw_progress_bar(
+                canvas, sx + 9, y + (24 if compact else 32), sw - 18, 7 if compact else 9, frac, col
+            )
+            cv2.putText(canvas, detail, (sx + 9, y + (48 if compact else 64)),
+                        font, 0.34 if compact else 0.39, (215, 220, 228), 1, cv2.LINE_AA)
+            y += card_h + card_gap
+
+        # ── 3. Active Context Guards & Hardware Pills ──
+        alert_h = 44 if compact else 66
+        if y + alert_h <= h - 38:
+            cv2.rectangle(canvas, (sx, y), (sx + sw, y + alert_h), (30, 29, 25), -1)
+            cv2.rectangle(canvas, (sx, y), (sx + sw, y + alert_h), (50, 54, 62), 1)
+            pills: List[Tuple[str, Tuple[int, int, int]]] = [
+                ("ESP32: LIVE" if hil_connected else "ESP32: OFF", (80, 210, 90) if hil_connected else (120, 125, 135))
+            ]
+            if features is not None:
+                if getattr(features, "imu_gated", False):
+                    pills.append(("IMU SHOCK", (0, 165, 255)))
+                if getattr(features, "eyeglass_glare_detected", False):
+                    pills.append(("GLARE GUARD", (0, 200, 255)))
+                if getattr(features, "sunglasses_occluded", False):
+                    pills.append(("SUNGLASSES", (0, 165, 255)))
+                if getattr(features, "speech_active", False):
+                    pills.append(("SPEECH", (140, 215, 255)))
+                if getattr(features, "highway_fixation_exempt", False):
+                    pills.append(("HIGHWAY", (140, 215, 255)))
+                if not getattr(features, "face_valid", True):
+                    pills.append(("NO FACE", (55, 65, 235)))
+            if getattr(self, "stabilize_display", False):
+                pills.append(("STAB ON", (255, 220, 80)))
+
+            px, py = sx + 8, y + (17 if compact else 22)
+            p_scale = 0.32 if compact else 0.36
+            row_step = 18 if compact else 24
+            for text, col in pills:
+                tw = cv2.getTextSize(text, font, p_scale, 1)[0][0]
+                if px + tw + 12 > sx + sw - 6:
+                    px = sx + 8
+                    py += row_step
+                if py > y + alert_h - 4:
+                    break
+                cv2.rectangle(canvas, (px - 4, py - 11), (px + tw + 6, py + 4), (44, 46, 52), -1)
+                cv2.rectangle(canvas, (px - 4, py - 11), (px + tw + 6, py + 4), col, 1)
+                cv2.putText(canvas, text, (px + 1, py), font, p_scale, col, 1, cv2.LINE_AA)
+                px += tw + 14
+            y += alert_h + (6 if compact else 10)
+
+        # ── 4. System Footer ──
+        fy = h - (10 if compact else 14)
+        cam_part = f"Cam {cam_fps:.0f} | " if cam_fps is not None else ""
+        sys_txt = f"{cam_part}UI {self._fps:.0f} FPS | Mesh: {self.overlay_mode.upper()}"
+        cv2.putText(canvas, sys_txt, (sx + 4, fy), font, 0.34 if compact else 0.38, (150, 158, 170), 1, cv2.LINE_AA)
+
+    def render_dashboard(
+        self,
+        frame: np.ndarray,
+        landmarks: Optional[np.ndarray],
+        features=None,
+        pnp_normalizer=None,
+        pnp_success: Optional[bool] = None,
+        assessment=None,
+        bayesian_state=None,
+        calibration_progress: Optional[float] = None,
+        roi_bounds: Optional[Tuple[int, int, int, int]] = None,
+        shift_vector: Optional[Tuple[float, float]] = None,
+        cam_fps: Optional[float] = None,
+        hil_connected: bool = False,
+    ) -> np.ndarray:
+        """Render the display frame according to self.hud_mode ('dashboard', 'clean', or 'debug').
+
+        - 'dashboard': Unobstructed camera pane on the left + dedicated automotive cockpit sidebar on the right.
+        - 'clean': Unobstructed camera pane with only a minimal top status pill and bottom alert bar.
+        - 'debug': Delegates directly to self.draw() with full resolution-adaptive telemetry overlay.
+        """
+        if self.hud_mode == "debug":
+            return self.draw(
+                frame,
+                landmarks,
+                features=features,
+                pnp_normalizer=pnp_normalizer,
+                pnp_success=pnp_success,
+                assessment=assessment,
+                bayesian_state=bayesian_state,
+                calibration_progress=calibration_progress,
+                roi_bounds=roi_bounds,
+                shift_vector=shift_vector,
+                cam_fps=cam_fps,
+            )
+
+        # Update FPS
+        now = time.time()
+        dt = now - self._prev_time
+        if dt > 0:
+            instant_fps = 1.0 / dt
+            self._fps = self._fps * (1 - self._fps_alpha) + instant_fps * self._fps_alpha
+        self._prev_time = now
+
+        is_gated = False
+        if features is not None:
+            is_gated = (not features.face_valid) or bool(features.imu_gated)
+
+        # Draw landmark overlay, pose axes, ROI box, and display stabilization on camera frame
+        t0 = time.perf_counter()
+        if (landmarks is not None and getattr(landmarks, "ndim", 0) >= 2 and
+                landmarks.shape[1] >= 2 and len(landmarks) > 0 and self.overlay_mode != "off"):
+            pts = np.rint(landmarks[:, :2]).astype(np.int32)
+            dimmed = is_gated
+            if self.overlay_mode == "solid":
+                draw_solid_face_regions(frame, pts, self.solid_parts, dimmed=dimmed, alpha=self.solid_alpha)
+            else:
+                if self.overlay_mode == "full":
+                    FULL_MESH_REGION.draw(frame, pts, dimmed=dimmed)
+                for region in KEY_REGIONS:
+                    region.draw(frame, pts, dimmed=dimmed)
+            if self.show_iris and len(pts) > max(LEFT_IRIS_CENTER, RIGHT_IRIS_CENTER):
+                c_r = RIGHT_IRIS_CORNERS_REGION.dimmed_color if dimmed else RIGHT_IRIS_CORNERS_REGION.color
+                c_l = LEFT_IRIS_CORNERS_REGION.dimmed_color if dimmed else LEFT_IRIS_CORNERS_REGION.color
+                cv2.drawMarker(frame, tuple(pts[LEFT_IRIS_CENTER]), c_r,
+                               cv2.MARKER_CROSS, 8, 1, line_type=cv2.LINE_AA)
+                cv2.drawMarker(frame, tuple(pts[RIGHT_IRIS_CENTER]), c_l,
+                               cv2.MARKER_CROSS, 8, 1, line_type=cv2.LINE_AA)
+            t1 = time.perf_counter()
+            self._last_overlay_ms = (t1 - t0) * 1000.0
+            self._overlay_ms_ema = (
+                self._overlay_ms_ema * (1 - self._overlay_alpha) + self._last_overlay_ms * self._overlay_alpha
+            )
+        else:
+            self._last_overlay_ms = 0.0
+            self._overlay_ms_ema = 0.0
+
+        if self.show_pose_axes and pnp_normalizer is not None and pnp_normalizer.rvec is not None:
+            pose_ok = True
+            if pnp_success is not None:
+                pose_ok = bool(pnp_success)
+            elif features is not None and getattr(features, "gating_reason", "") == "no_pose":
+                pose_ok = False
+            if pose_ok:
+                self._draw_pose_axes(frame, pnp_normalizer, is_gated=is_gated)
+
+        if self.show_roi_box and roi_bounds is not None:
+            self._draw_roi_and_shift(frame, roi_bounds, shift_vector)
+
+        if self.stabilize_display:
+            self._apply_display_stabilization(frame, landmarks, shift_vector)
+
+        h, w = frame.shape[:2]
+        if features is not None:
+            border_color = (0, 0, 255) if is_gated else (0, 255, 0)
+            cv2.rectangle(frame, (0, 0), (w - 1, h - 1), border_color, 2)
+
+        # Keep clickable solid-parts legend only in solid mode so mouse toggles work seamlessly
+        if self.overlay_mode == "solid":
+            self._draw_legend(frame, is_gated=is_gated)
+
+        self._draw_bottom_strip(
+            frame,
+            features=features,
+            assessment=assessment,
+            bayesian_state=bayesian_state,
+            hil_connected=hil_connected,
+        )
+
+        if self.hud_mode == "clean":
+            if assessment is not None:
+                self._draw_status_banner(frame, assessment, bayesian_state, calibration_progress)
+            return frame
+
+        # Dashboard split-screen canvas: [ Clean Camera Feed | Automotive Cockpit Sidebar ]
+        sidebar_w = 340 if h < 600 else 380
+        total_w = w + sidebar_w
+        if (self._dashboard_canvas is None or
+                self._dashboard_canvas.shape != (h, total_w, 3) or
+                self._dashboard_canvas.dtype != frame.dtype):
+            self._dashboard_canvas = np.empty((h, total_w, 3), dtype=frame.dtype)
+
+        canvas = self._dashboard_canvas
+        canvas[:, :w] = frame
+        self._draw_cockpit_sidebar(
+            canvas,
+            cam_w=w,
+            features=features,
+            assessment=assessment,
+            bayesian_state=bayesian_state,
+            calibration_progress=calibration_progress,
+            cam_fps=cam_fps,
+            hil_connected=hil_connected,
+        )
+        return canvas

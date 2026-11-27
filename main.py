@@ -31,7 +31,7 @@ if sys.version_info < (3, 9):
 
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -85,6 +85,9 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--overlay-mode", type=str, choices=["off", "regions", "full", "solid"], default="regions",
         help="HUD landmark overlay mode: 'regions' (default key regions), 'full' (full mesh), 'solid' (color-filled facial parts), 'off'")
+    parser.add_argument(
+        "--hud-mode", type=str, choices=["dashboard", "clean", "debug"], default="dashboard",
+        help="HUD display layout: 'dashboard' (default split-screen cockpit), 'clean' (minimal camera), or 'debug' (full text overlay)")
     parser.add_argument(
         "--mesh-style", type=str, choices=["regions", "full", "solid", "contours", "dots", "off"], default=None,
         help="Legacy alias for --overlay-mode")
@@ -365,11 +368,12 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
         show_pose_axes=not args.no_axes,
         enabled_solid_parts=enabled_parts,
         stabilize_display=getattr(args, "stabilize_display", False),
+        hud_mode=getattr(args, "hud_mode", "dashboard"),
     )
 
     if not args.headless:
         try:
-            cv2.namedWindow("Driver Monitor")
+            cv2.namedWindow("Driver Monitor", cv2.WINDOW_NORMAL)
             cv2.setMouseCallback("Driver Monitor", visualizer.handle_mouse_click)
         except cv2.error:
             pass
@@ -388,7 +392,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
           f"@ {capture.fps:.1f} fps (est.)")
     print(f"[DMS] Input type: {'Grayscale (NIR)' if capture.is_grayscale else 'BGR (RGB camera)'}")
     if not args.headless:
-        print("[DMS] Controls: 'q' quit | 'p' pause | 'v' overlay | 'r' ROI box | 's' video stabilizer | 'u' unlatch/reset")
+        print("[DMS] Controls: 'q' quit | 'p' pause | 'd' HUD view | 'v' overlay | 'r' ROI box | 's' video stabilizer | 'u' unlatch/reset")
         print("[DMS] Solid mode: [1] Forehead [2] Cheeks [3] Chin [4] Lips [5] Eyes [6] Nose [7] Brows [8] Face | [0] Toggle all")
 
     # ── Main loop ──
@@ -400,6 +404,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
     telemetry_frames = 0
     telemetry_proc_s = 0.0
     video_writer: Optional[cv2.VideoWriter] = None
+    video_writer_size: Optional[Tuple[int, int]] = None
 
     last_raw_frame = None
     last_smooth_landmarks = None
@@ -461,7 +466,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                         visualizer._mouse_clicked = False
                         if last_raw_frame is not None:
                             viz_frame = last_raw_frame.copy() if len(last_raw_frame.shape) == 3 else cv2.cvtColor(last_raw_frame, cv2.COLOR_GRAY2BGR)
-                            visualizer.draw(
+                            display_frame = visualizer.render_dashboard(
                                 viz_frame,
                                 last_smooth_landmarks,
                                 last_features,
@@ -472,8 +477,9 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                                 calibration_progress=calibrator.progress,
                                 roi_bounds=last_roi_bounds,
                                 shift_vector=last_shift_vector,
+                                hil_connected=hil_bridge.connected,
                             )
-                            cv2.imshow("Driver Monitor", viz_frame)
+                            cv2.imshow("Driver Monitor", display_frame)
                 else:
                     time.sleep(0.05)
                 continue
@@ -561,7 +567,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                 if not args.headless or args.output_video:
                     try:
                         viz_frame = frame.copy() if len(frame.shape) == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-                        visualizer.draw(
+                        display_frame = visualizer.render_dashboard(
                             viz_frame,
                             None,
                             features,
@@ -572,17 +578,24 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                             calibration_progress=calibrator.progress,
                             roi_bounds=face_bbox,
                             shift_vector=(dx_cam, dy_cam),
+                            hil_connected=hil_bridge.connected,
                         )
                         if args.output_video:
                             if video_writer is None:
-                                h_out, w_out = viz_frame.shape[:2]
+                                h_out, w_out = display_frame.shape[:2]
+                                video_writer_size = (w_out, h_out)
                                 fps_out = capture.fps if (capture.fps and capture.fps > 0) else 30.0
                                 fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                                video_writer = cv2.VideoWriter(args.output_video, fourcc, fps_out, (w_out, h_out))
-                            video_writer.write(viz_frame)
+                                video_writer = cv2.VideoWriter(args.output_video, fourcc, fps_out, video_writer_size)
+                            out_frame = (
+                                cv2.resize(display_frame, video_writer_size)
+                                if (display_frame.shape[1], display_frame.shape[0]) != video_writer_size
+                                else display_frame
+                            )
+                            video_writer.write(out_frame)
 
                         if not args.headless:
-                            cv2.imshow("Driver Monitor", viz_frame)
+                            cv2.imshow("Driver Monitor", display_frame)
                             action = _poll_gui_events(wait_ms=1)
                             if action == "quit":
                                 break
@@ -720,7 +733,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
             if not args.headless or args.output_video:
                 try:
                     viz_frame = frame.copy() if len(frame.shape) == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-                    visualizer.draw(
+                    display_frame = visualizer.render_dashboard(
                         viz_frame,
                         smooth_landmarks,
                         features,
@@ -732,17 +745,24 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                         roi_bounds=current_roi_bounds,
                         shift_vector=(dx_cam, dy_cam),
                         cam_fps=cam_fps,
+                        hil_connected=hil_bridge.connected,
                     )
                     if args.output_video:
                         if video_writer is None:
-                            h_out, w_out = viz_frame.shape[:2]
+                            h_out, w_out = display_frame.shape[:2]
+                            video_writer_size = (w_out, h_out)
                             fps_out = capture.fps if (capture.fps and capture.fps > 0) else 30.0
                             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                            video_writer = cv2.VideoWriter(args.output_video, fourcc, fps_out, (w_out, h_out))
-                        video_writer.write(viz_frame)
+                            video_writer = cv2.VideoWriter(args.output_video, fourcc, fps_out, video_writer_size)
+                        out_frame = (
+                            cv2.resize(display_frame, video_writer_size)
+                            if (display_frame.shape[1], display_frame.shape[0]) != video_writer_size
+                            else display_frame
+                        )
+                        video_writer.write(out_frame)
 
                     if not args.headless:
-                        cv2.imshow("Driver Monitor", viz_frame)
+                        cv2.imshow("Driver Monitor", display_frame)
                         action = _poll_gui_events(wait_ms=1)
                         if action == "quit":
                             break

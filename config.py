@@ -10,6 +10,8 @@ import json
 from dataclasses import dataclass, field, fields
 from typing import Optional, Tuple
 
+MODEL_SCHEMA_VERSION: str = "2.0"
+
 
 @dataclass(frozen=True)
 class PipelineConfig:

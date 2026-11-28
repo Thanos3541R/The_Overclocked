@@ -113,6 +113,114 @@ class TestImpairmentClassifier:
         assert assessment.risk_score >= 55.0
         assert any("INGRESS ALERT" in ind for ind in assessment.primary_indicators)
 
+    def test_strict_schema_raises_on_unknown_feature(self, tmp_path):
+        """strict_schema=True raises ValueError when a model expects an unknown/missing feature name."""
+        import joblib
+        from sklearn.linear_model import LogisticRegression
+        from config import MODEL_SCHEMA_VERSION
+
+        model = LogisticRegression()
+        model.fit(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32), np.array([0, 1]))
+
+        bad_artifact = tmp_path / "bad_schema_model.joblib"
+        joblib.dump(
+            {
+                "model": model,
+                "feature_names": ["ear_avg_mean", "unknown_nonexistent_feature"],
+                "schema_version": MODEL_SCHEMA_VERSION,
+            },
+            str(bad_artifact),
+        )
+
+        with pytest.raises(ValueError, match="unknown_nonexistent_feature"):
+            ImpairmentClassifier(model_path=str(bad_artifact), strict_schema=True)
+
+        # Also verify _predict_ml_probability raises ValueError if missing features occur at inference time
+        clf = ImpairmentClassifier(strict_schema=True)
+        clf._ml_model = model
+        clf._ml_feature_names = ["ear_avg_mean", "unknown_runtime_feature"]
+        clf._ml_min_infer_len = 1
+        clf._ml_infer_stride = 1
+        with pytest.raises(ValueError, match="unknown_runtime_feature"):
+            clf._predict_ml_probability(FrameFeatures(face_valid=True, ear_avg=0.28))
+
+    def test_non_strict_schema_refuses_zero_fill_and_falls_back_to_none(self, tmp_path, caplog):
+        """strict_schema=False refuses silent zero-filling and returns None (clean rule-only fallback)."""
+        import logging
+        import joblib
+        from sklearn.linear_model import LogisticRegression
+        from config import MODEL_SCHEMA_VERSION
+
+        model = LogisticRegression()
+        model.fit(np.array([[0.0, 1.0], [1.0, 0.0]], dtype=np.float32), np.array([0, 1]))
+
+        bad_artifact = tmp_path / "incompatible_model.joblib"
+        joblib.dump(
+            {
+                "model": model,
+                "feature_names": ["ear_avg_mean", "missing_voice_feature"],
+                "schema_version": MODEL_SCHEMA_VERSION,
+            },
+            str(bad_artifact),
+        )
+
+        with caplog.at_level(logging.WARNING):
+            clf_from_disk = ImpairmentClassifier(model_path=str(bad_artifact), strict_schema=False)
+
+        assert clf_from_disk._ml_model is None
+        assert any("Disabling incompatible ML model" in rec.message for rec in caplog.records)
+        assert clf_from_disk._predict_ml_probability(FrameFeatures(face_valid=True, ear_avg=0.28)) is None
+        assessment = clf_from_disk.evaluate_temporal_stream(FrameFeatures(face_valid=True, ear_avg=0.28))
+        assert assessment.ml_model_active is False
+        assert assessment.ml_probability is None
+        assert assessment.classification == "SOBER"
+
+        # Also verify _predict_ml_probability directly refuses silent zero-filling and logs once
+        caplog.clear()
+        clf_runtime = ImpairmentClassifier(strict_schema=False)
+        clf_runtime._ml_model = model
+        clf_runtime._ml_feature_names = ["ear_avg_mean", "missing_runtime_feature"]
+        clf_runtime._ml_min_infer_len = 1
+        clf_runtime._ml_infer_stride = 1
+        clf_runtime._last_ml_prob = 0.85
+
+        with caplog.at_level(logging.WARNING):
+            prob1 = clf_runtime._predict_ml_probability(FrameFeatures(face_valid=True, ear_avg=0.28))
+            prob2 = clf_runtime._predict_ml_probability(FrameFeatures(face_valid=True, ear_avg=0.28))
+
+        assert prob1 is None
+        assert prob2 is None
+        assert clf_runtime._schema_mismatch_logged is True
+        mismatch_logs = [rec for rec in caplog.records if "missing_runtime_feature" in rec.message]
+        assert len(mismatch_logs) == 1
+
+    def test_validate_model_schema_duplicates_empty_and_version(self, caplog):
+        """_validate_model_schema rejects empty/duplicate features and checks artifact_version."""
+        import logging
+
+        clf_non_strict = ImpairmentClassifier(strict_schema=False)
+        with pytest.raises(ValueError, match="empty"):
+            clf_non_strict._validate_model_schema([])
+
+        with pytest.raises(ValueError, match="duplicate"):
+            clf_non_strict._validate_model_schema(["ear_avg_mean", "ear_avg_mean"])
+
+        with caplog.at_level(logging.WARNING):
+            clf_non_strict._validate_model_schema(["ear_avg_mean"], artifact_version=None)
+            clf_non_strict._validate_model_schema(["ear_avg_mean"], artifact_version=None)
+        legacy_warnings = [rec for rec in caplog.records if "Legacy ML model" in rec.message]
+        assert len(legacy_warnings) == 1
+
+        caplog.clear()
+        with caplog.at_level(logging.WARNING):
+            clf_non_strict._schema_version_warned = False
+            clf_non_strict._validate_model_schema(["ear_avg_mean"], artifact_version="0.0-mismatch")
+        assert any("schema_version mismatch" in rec.message for rec in caplog.records)
+
+        clf_strict = ImpairmentClassifier(strict_schema=True)
+        with pytest.raises(ValueError, match="schema_version mismatch"):
+            clf_strict._validate_model_schema(["ear_avg_mean"], artifact_version="0.0-mismatch")
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

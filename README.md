@@ -1,7 +1,7 @@
 # The Overclocked: Oculomotor, Postural & Vocal Driver Monitoring System (DMS)
 
 [![Python 3.10–3.11](https://img.shields.io/badge/python-3.10%20%7C%203.11-blue.svg)](https://www.python.org/)
-[![Tests Passing](https://img.shields.io/badge/tests-314%2B%20passed%20(100%25)-brightgreen.svg)](#15-verification--automated-test-suite-314-tests)
+[![Tests Passing](https://img.shields.io/badge/tests-337%20passed%20(100%25)-brightgreen.svg)](#15-verification--automated-test-suite-337-tests)
 [![ML ROC-AUC](https://img.shields.io/badge/ROC--AUC-0.922%20(337%20Subjects)-00b4d8.svg)](#8-hybrid-ml-classifier--wald-sprt-sequential-bayesian-filter)
 [![Audio DSP](https://img.shields.io/badge/Audio%20DSP-AV--VAD%20%2B%20FFT%20(%3C0.6ms)-9b5de5.svg)](#6-audio-visual-voice-intoxication-dsp-engine-pipelineaudio_extractorpy)
 [![Target FPS](https://img.shields.io/badge/Edge%20CPU-30--60%2B%20FPS-orange.svg)](#3-4-layer-subsystem-deep-dive--module-map)
@@ -10,7 +10,7 @@
 **The Overclocked** is a real-time, edge-optimized **Oculomotor, Postural, and Vocal Driver Monitoring System (DMS)** built in Python (OpenCV, MediaPipe Face Mesh 478-point + 10-iris topology, NumPy/SciPy DSP, and Scikit-Learn). It passively measures **strictly involuntary subcortical, brainstem, and autonomic micromotions** alongside **lip-gated vocal-tract acoustics** from a single driver-facing camera (RGB or 940nm Near-Infrared) and cabin microphone to detect alcohol intoxication and severe fatigue within a **15–30 second speed-governed ingress evaluation window**.
 
 > **🤖 AI & Teammate Context Notice:**  
-> This `README.md` serves as the **Single Source of Truth (SSOT)** for teammates and AI coding assistants (Google Antigravity, Gemini, Claude, Cursor). It documents the complete 4-layer architecture, all 48 visual + 7 acoustic telemetry channels, the 10-phase cabin vibration hardening pipeline, the granular geometric/pose guards, the Audio-Visual Voice Activity Gated (AV-VAD) acoustic engine, the Anti-Masking Divergence engine (`M_mask`), the Wald SPRT Bayesian safety filter, the TRIZ engineering matrix, and the Raspberry Pi 5 + ESP32 Hardware-in-the-Loop (HIL) deployment topology.
+> This `README.md` serves as the **Single Source of Truth (SSOT)** for teammates and AI coding assistants (Google Antigravity, Gemini, Claude, Cursor). It documents the complete 4-layer architecture, all 48 visual + 7 acoustic telemetry channels, the 10-phase cabin vibration hardening pipeline, the granular geometric/pose guards, the Audio-Visual Voice Activity Gated (AV-VAD) acoustic proxy engine, the Anti-Masking Divergence engine (`M_mask`), the SPRT-inspired heuristic temporal evidence accumulator, the TRIZ engineering matrix, and the Raspberry Pi 5 + ESP32 Hardware-in-the-Loop (HIL) deployment topology.
 
 > **⚠️ Regulatory & Clinical Candor Disclaimer:**  
 > This system is an **edge AI measurement and research framework**, not a clinically certified medical device or ISO 26262 certified production safety unit. While the ML model is cross-validated across 9,460 temporal windows (337 subjects), heuristic rule cutoffs represent physiological design targets. Camera-based oculomotor tracking reliably resolves impairment from `~0.05% BAC` upward; catching impairment down to India's strict `0.03% BAC` legal limit requires secondary multi-modal corroboration (vocal dysarthria + smart seatbelt/breath sensors).
@@ -25,14 +25,14 @@
 5. [Biometric Feature Engine: Section A (Involuntary) vs. Section B (Masking)](#5-biometric-feature-engine-section-a-involuntary-vs-section-b-masking)
 6. [Audio-Visual Voice Intoxication DSP Engine (`pipeline/audio_extractor.py`)](#6-audio-visual-voice-intoxication-dsp-engine-pipelineaudio_extractorpy)
 7. [Personal Baseline Calibration & Drunk Ingress Protection](#7-personal-baseline-calibration--drunk-ingress-protection)
-8. [Hybrid ML Classifier & Wald SPRT Sequential Bayesian Filter](#8-hybrid-ml-classifier--wald-sprt-sequential-bayesian-filter)
+8. [Hybrid ML Classifier & SPRT-Inspired Heuristic Evidence Accumulator](#8-hybrid-ml-classifier--sprt-inspired-heuristic-evidence-accumulator)
 9. [Tri-Modal Fusion & 4-Tier Impairment Severity Grading](#9-tri-modal-fusion--4-tier-impairment-severity-grading)
 10. [TRIZ Engineering Contradiction Matrix & Separation Principles](#10-triz-engineering-contradiction-matrix--separation-principles)
 11. [Project Evolution Roadmap & Dataset Cleaning Pipeline](#11-project-evolution-roadmap--dataset-cleaning-pipeline)
 12. [Hardware-in-the-Loop (HIL) Edge Deployment (Raspberry Pi 5 + ESP32)](#12-hardware-in-the-loop-hil-edge-deployment-raspberry-pi-5--esp32)
 13. [Installation, CLI Quick Start & Live HUD Controls](#13-installation-cli-quick-start--live-hud-controls)
 14. [Repository Directory Structure & AI Context Index](#14-repository-directory-structure--ai-context-index)
-15. [Verification & Automated Test Suite (314+ Tests)](#15-verification--automated-test-suite-314-tests)
+15. [Verification & Automated Test Suite (337 Tests)](#15-verification--automated-test-suite-337-tests)
 16. [Ethics, Biometric Privacy & DPDPA Compliance](#16-ethics-biometric-privacy--dpdpa-compliance)
 
 ---
@@ -115,9 +115,9 @@ flowchart TD
 | **Layer 2** | `pipeline/pnp_normalizer.py` | 8-point skull-bound `cv2.solvePnP` (`SOLVEPNP_ITERATIVE` + extrinsic guess reuse + `SQPNP`/`EPNP` fallbacks), view-ray perspective angle compensation, mirror `±42°` yaw bifurcation suppression, and **pure 2D in-plane inter-canthal roll de-rotation**. | `~1.2 ms` / frame |
 | **Layer 2** | `pipeline/head_pose_estimator.py`<br>`pipeline/imu_gate.py` | Freezes feature extraction (`HOLD_LAST`) on extreme head turns (`|yaw| > 35°`, `pitch not in [-30°, +25°]`) or transient pothole shocks (`> 4.0 m/s²` for `150 ms`) via a 5-point Savitzky-Golay quadratic polynomial fit decoupled from voluntary nods (`rot_vel < 20°/s`). Enforces a **25% max freeze duty-cycle cap** on rough roads. | `< 0.2 ms` / frame |
 | **Layer 3** | `pipeline/feature_extractor.py` | Thread-safe (`threading.RLock`) 48-channel visual biometric engine: pose-compensated 6-pt EAR, 3-pt OLS blink velocity (`v_up`), `O(1)` ring-buffer PERCLOS, 5-pt iris centroid gaze, saccade kinematics, GEN nystagmus FSM, smooth pursuit fragmentation, binocular vergence (LOC), VOR gain, postural sway, rPPG pulse/HRV, and Section B anti-masking metrics. | `~1.8 ms` / frame |
-| **Layer 3** | `pipeline/audio_extractor.py` | **Audio-Visual Voice Activity Gated (AV-VAD) Acoustic Engine:** Vectorized Wiener-Khinchin FFT autocorrelation & spectral DSP extracting **Local 3-Frame RAP Vocal Jitter (%)**, **Vocal Shimmer (%)**, **Harmonics-to-Noise Ratio (HNR dB)**, **Formant `F2` Slurring Velocity (`Hz/ms`)**, and **Speech Pause Ratio** with 3-frame EMA smoothing. | `< 0.6 ms` / window |
+| **Layer 3** | `pipeline/audio_extractor.py` | **Audio-Visual Voice Activity Gated (AV-VAD) Acoustic Proxy Engine:** Vectorized Wiener-Khinchin FFT autocorrelation & spectral DSP extracting real-time acoustic proxies: **Overlapping-Frame Perturbation Proxies (`vocal_jitter_pct`, `vocal_shimmer_pct`)**, **Harmonics-to-Noise Ratio (HNR dB)**, **850–2500 Hz Spectral-Centroid `F2` Transition Proxy (`Hz/ms`)**, and **Speech Pause Ratio** with 3-frame EMA smoothing. | `< 0.6 ms` / window |
 | **Layer 4** | `pipeline/calibration.py` | 30-second rolling median `PersonalBaselineCalibrator` with off-axis camera mounting zero-tare and **Drunk Ingress Protection** (clamping baseline `EAR in [0.25, 0.38]`, `v_up in [1.80, 3.20] EAR/s`, `Asymmetry <= 0.05`). | `< 0.1 ms` / frame |
-| **Layer 4** | `pipeline/classifier.py`<br>`pipeline/bayesian_filter.py` | Hybrid rule-based + calibrated `HistGradientBoostingClassifier` ML inference with NIR chromaticity weight redistribution, catatonic stupor override, secondary voice corroboration, and **Wald's SPRT Sequential Bayesian Filter** (`lambda = 2.0` leaky decay, `P >= 0.999` for `>= 15.0 s`). | `< 0.5 ms` / frame |
+| **Layer 4** | `pipeline/classifier.py`<br>`pipeline/bayesian_filter.py` | Hybrid rule-based + calibrated `HistGradientBoostingClassifier` ML inference (with strict feature-schema validation) + NIR chromaticity redistribution, catatonic stupor override, secondary voice corroboration, and an **SPRT-inspired heuristic temporal evidence accumulator (research prototype; not ISO 26262 certified)** (`P >= 0.999` for `>= 15.0 s`). | `< 0.5 ms` / frame |
 | **Layer 4** | `utils/visualization.py`<br>`utils/overlay_regions.py` | Vectorized `cv2.polylines` HUD renderer with 9 anatomical color-coded regions, top-center diagnostic banner, ROI/stabilizer shift vector display, live voice readout, and interactive hotkeys. | `< 0.85 ms` / frame |
 
 ---
@@ -262,19 +262,19 @@ $$R(\tau) = \mathcal{F}^{-1}\left( |\mathcal{F}(W \odot X)|^2 \right)$$
 * Evaluates fundamental pitch lags corresponding to human vocal frequencies `F0 in [80 Hz, 320 Hz]`.
 * Requires at least `5 voiced frames (>= 100 ms)` with normalized autocorrelation peak `r_max >= 0.30` and `voiced_ratio >= 0.20`, completely rejecting broadband road/wind noise (`np.random.normal`).
 
-### 6.4 Five Involuntary Vocal Biomarkers & Prosodic Monotone Separation
-1. **Local 3-Frame RAP Vocal Jitter (`vocal_jitter_pct`):**
-   Standard 2-point pitch differences (`|T[i+1] - T[i]|`) mistake normal expressive syllable intonation (*"Hello, how are you?"*) for vocal cord tremor. We compute clinical **Relative Average Perturbation (RAP)**—the local 3-frame deviation from the linear trend across contiguous voiced frames where pitch does not jump across syllable/octave boundaries (`< 12%`):
+### 6.4 Five Real-Time Acoustic Proxy Biomarkers & Prosodic Monotone Separation
+1. **Overlapping-Frame Vocal Jitter Proxy (`vocal_jitter_pct`):**
+   Standard 2-point pitch differences (`|T[i+1] - T[i]|`) mistake normal expressive syllable intonation (*"Hello, how are you?"*) for vocal cord tremor. We compute an overlapping-frame acoustic perturbation proxy (3-frame deviation from the local trend across contiguous voiced frames where pitch does not jump across syllable/octave boundaries `< 12%`; not a clinically validated glottal-cycle measurement):
    $$\text{Jitter}_{\text{RAP}} (\%) = \frac{\frac{1}{N-2}\sum_{i=2}^{N-1} \left|T_i - \frac{T_{i-1} + T_{i+1}}{2}\right|}{\frac{1}{N}\sum_{i=1}^N T_i} \times 100$$
-2. **Cycle-to-Cycle Vocal Shimmer (`vocal_shimmer_pct`):**
-   Measures micro-instability in peak-to-peak glottal amplitude across contiguous voiced frames (rises above `4.2%` under laryngeal hypotonia):
+2. **Overlapping-Frame Vocal Shimmer Proxy (`vocal_shimmer_pct`):**
+   An overlapping-frame acoustic amplitude perturbation proxy across contiguous voiced frames (rises above `4.2%` under laryngeal hypotonia; not a clinically validated glottal-cycle measurement):
    $$\text{Shimmer} (\%) = \frac{\frac{1}{N-1}\sum_{i=1}^{N-1} |A_{i+1} - A_i|}{\frac{1}{N}\sum_{i=1}^N A_i} \times 100$$
 3. **Room-Calibrated Harmonics-to-Noise Ratio (`vocal_hnr_db`):**
    Measures glottal breathiness and incomplete vocal fold closure from the autocorrelation peak `r_max`:
    $$\text{HNR (dB)} = 10 \cdot \log_{10}\left(\frac{r_{\max}}{1.0 - r_{\max}}\right)$$
    Calibrated for real laptop/cabin acoustics (`< 12.0 dB` threshold) so normal room reverberation is never penalized as hoarseness.
-4. **Formant `F2` Slurring Transition Velocity (`formant_f2_slope_hz_ms`):**
-   Extracts the spectral centroid within the second-formant tongue resonance band (`[850 Hz, 2600 Hz]`) via batch RFFT and computes mean transition speed `|d_F2| / dt_ms`. Sober consonant-vowel articulation exhibits brisk tongue movement (`20–30 Hz/ms`), whereas alcohol-induced dysarthria ("slurred speech") flattens `F2` velocity below `12.0 Hz/ms`.
+4. **Spectral-Centroid `F2` Transition Proxy (`formant_f2_slope_hz_ms`):**
+   Extracts an `850–2500 Hz` power-weighted spectral-centroid transition proxy via batch RFFT (not LPC formant tracking) and computes mean transition speed `|d_centroid| / dt_ms`. Sober consonant-vowel articulation exhibits brisk spectral transitions (`20–30 Hz/ms`), whereas alcohol-induced dysarthria ("slurred speech") flattens transition velocity below `12.0 Hz/ms`.
 5. **Prosodic Monotone vs. Expressive Intonation Check & 3-Frame EMA:**
    * Sober expressive speakers exhibit natural pitch variation (`F0 std >= 8 Hz`) with low local RAP jitter and fast `F2` transitions.
    * Intoxicated speakers exhibit flat, monotone pitch (`F0 std < 8 Hz`) paired with elevated local RAP jitter and sluggish `F2` slopes.
@@ -301,7 +301,7 @@ If the driver's ingress medians violate any of these physiological limits, `ingr
 
 ---
 
-## 8. Hybrid ML Classifier & Wald SPRT Sequential Bayesian Filter
+## 8. Hybrid ML Classifier & SPRT-Inspired Heuristic Evidence Accumulator
 
 ### 8.1 Multi-Subject Machine Learning Pipeline (`train_baseline.py`)
 * **Model Architecture:** `HistGradientBoostingClassifier` (100–120 trees, `max_depth=4`, `learning_rate=0.05`, `l2_regularization=1.0`) wrapped in `CalibratedClassifierCV(method="sigmoid", cv=3)` for Platt probability scaling.
@@ -312,8 +312,8 @@ If the driver's ingress medians violate any of these physiological limits, `ingr
   * **Involuntary-Only Model:** `0.876 ROC-AUC`, `78.7% Sensitivity`, `79.8% Specificity`.
   * **All-Features Model:** `0.922 ROC-AUC`, `0.799 PR-AUC`, `82.2% Sensitivity`, `85.8% Specificity`.
 
-### 8.2 Sequential Bayesian Evidence Filter (`pipeline/bayesian_filter.py`)
-Instead of triggering lockouts on single-frame spikes, the system accumulates log-likelihood ratios over time using **Wald's Sequential Probability Ratio Test (SPRT)**:
+### 8.2 SPRT-Inspired Heuristic Temporal Evidence Accumulator (`pipeline/bayesian_filter.py`)
+Instead of triggering lockouts on single-frame spikes, the system accumulates temporal log-odds over time using an **SPRT-inspired heuristic temporal evidence accumulator (research prototype; not ISO 26262 certified)** outputting a temporal confidence index rather than a clinically calibrated probability:
 
 $$\log \Lambda_t = \log \Lambda_{t-1} + \log \left(\frac{P(\text{biomarkers}_t \mid H_{\text{Impaired}})}{P(\text{biomarkers}_t \mid H_{\text{Sober}})}\right) + \Delta \Lambda_{\text{audio}} - \lambda \cdot \Delta t$$
 
@@ -413,15 +413,17 @@ pip install -r requirements.txt
 
 ### 2. Run Live Driver Monitoring (Camera + Live Microphone HUD)
 ```bash
-# Launch live camera (index 0) + live microphone Audio-Visual VAD
+# Launch live camera (index 0) + live microphone Audio-Visual VAD (cockpit dashboard UI)
 python main.py
 
-# Launch on a recorded video file (synchronizes embedded .mp4 audio automatically)
-python main.py --video /path/to/video.mp4 --save-csv --csv-path ./driver_telemetry.csv
+# Launch on a recorded video file with correlated-frame evidence throttling (--evidence-interval)
+python main.py --source /path/to/video.mp4 --save-csv --csv-path ./driver_telemetry.csv --evidence-interval 0.5
 
-# Run headless for high-throughput embedded logging
-python main.py --video /path/to/video.mp4 --headless --save-csv
+# Run headless for high-throughput embedded logging with per-stage p50/p95/p99 latency profiling
+python main.py --source /path/to/video.mp4 --headless --save-csv
 ```
+* **Evidence Throttling (`--evidence-interval`, default `0.5s`):** Limits `BayesianEvidenceAccumulator` log-odds updates to at most once per `0.5s` so correlated consecutive video frames cannot inflate temporal confidence prematurely.
+* **Per-Stage Latency & Capture Telemetry (`StageLatencyProfiler`):** Logs nominal vs. measured `actual_capture_fps`, `processing_fps`, `dropped_frames`, and rolling `p50`/`p95` end-to-end latency during runtime, and prints a full **`p50` / `p95` / `p99` (ms)** breakdown (`capture`, `mediapipe`, `features`, `audio`, `ml_classify`, `end_to_end`) on shutdown.
 
 ### 3. Interactive Live HUD Hotkeys
 While the live OpenCV HUD window is active:
@@ -478,20 +480,20 @@ The_Overclocked/
 │   ├── audio_extractor.py         # Lip-gated AV-VAD acoustic DSP engine (.mp4 FFmpeg / live mic / ESP32 I2S hooks)
 │   ├── calibration.py             # 30s online median personal calibrator with Drunk Ingress sanity bounding
 │   ├── classifier.py              # Hybrid rule + ML classifier with NIR weight redistribution & catatonic stupor catch
-│   ├── bayesian_filter.py         # Wald SPRT sequential log-odds accumulator with leaky decay & Park-gear latch
+│   ├── bayesian_filter.py         # SPRT-inspired heuristic temporal evidence accumulator with leaky decay, --evidence-interval & Park-gear latch
 │   └── training_buffer.py         # Dual-mode (29-channel core / 48-channel extended + audio) windowed .npz exporter
 ├── utils/
 │   ├── landmarks.py               # Canonical 8-pt 3D skull model, subject-anatomical iris indices & 64-pt T-zone
 │   ├── overlay_regions.py         # Vectorized batch polyline & solid-fill renderer for 9 anatomical facial zones
-│   └── visualization.py           # High-speed OpenCV HUD telemetry panel, diagnostic banner, ROI overlay & voice status
+│   └── visualization.py           # Automotive cockpit split-screen dashboard, HUD telemetry panel, ROI overlay & voice status
 └── tests/
     ├── sample_driver_video.mp4    # Regression test video fixture
-    └── test_*.py                  # 17+ automated test suites (314+ unit, vibration-invariance, voice & integration tests)
+    └── test_*.py                  # 21 automated test suites (337 unit, vibration-invariance, voice, HIL & integration tests)
 ```
 
 ---
 
-## 15. Verification & Automated Test Suite (314+ Tests)
+## 15. Verification & Automated Test Suite (337 Tests)
 
 Run the complete verification suite with a single command:
 

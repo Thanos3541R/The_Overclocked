@@ -1,8 +1,16 @@
-"""Driver Impairment Classification & Scoring Engine (Hybrid ML + Clinical Rule Matrix).
+"""Driver Impairment Classification & Scoring Engine (Hybrid Rule Engine + Optional ML).
 
-Combines trained gradient-boosted involuntary ocular models
-(models/involuntary_model.joblib) with deterministic NHTSA/DRE clinical rules,
-feeding calibrated probability streams into the BayesianEvidenceAccumulator.
+Evaluates deterministic NHTSA/DRE clinical rules and optionally fuses probabilities
+from a trained ML classifier (disabled unless ``enable_ml_model=True`` or an explicit
+``model_path`` is provided) with strict feature-schema validation.
+
+Feature-schema validation enforces:
+  - Non-empty, duplicate-free ``feature_names`` metadata on loaded model artifacts.
+  - Schema version checks against ``MODEL_SCHEMA_VERSION`` (warning once on legacy
+    artifacts or version drift in non-strict mode; raising ``ValueError`` on version
+    mismatch when ``strict_schema=True``).
+  - Exact feature-name matching during both artifact loading and rolling-window ML
+    inference (never silently zero-filling missing or unknown feature names).
 
 Evaluates biological markers of alcohol intoxication and drowsiness:
   1. Static Image Analysis:
@@ -16,7 +24,7 @@ Evaluates biological markers of alcohol intoxication and drowsiness:
      - Involuntary blink upstroke/downstroke slowing
      - Gaze-Evoked Nystagmus (GEN) & Lack of Convergence (LOC)
      - Gaze tunneling (reduced σ_yaw), PERCLOS & microsleep episodes
-     - Real-time rolling-window ML probability fusion
+     - Optional rolling-window ML probability fusion with rule-only fallback
 """
 import logging
 import os
@@ -28,6 +36,7 @@ import numpy as np
 
 logger = logging.getLogger(__name__)
 
+from config import MODEL_SCHEMA_VERSION
 from pipeline.feature_extractor import FrameFeatures, is_monochrome_frame
 from utils.landmarks import RIGHT_EYE_CONTOUR, LEFT_EYE_CONTOUR
 
@@ -78,7 +87,8 @@ class ImpairmentClassifier:
                  fps: float = 30.0,
                  window_sec: float = 3.0,
                  max_occlusion_hold_frames: int = 15,
-                 enable_ml_model: bool = False):
+                 enable_ml_model: bool = False,
+                 strict_schema: bool = False):
         """
         Args:
             sober_ear_baseline: Expected normal awake EAR for an alert driver.
@@ -90,6 +100,9 @@ class ImpairmentClassifier:
             fps: Expected stream framerate for physical-time ML window sizing (default 30.0).
             window_sec: Physical window duration in seconds for ML summary features (default 3.0s).
             max_occlusion_hold_frames: Max consecutive missing-face frames before clearing ML buffer.
+            enable_ml_model: Enable automatic discovery/loading of trained ML artifacts.
+            strict_schema: If True, raise ValueError on ML schema/version/feature mismatches
+                instead of logging and falling back to rule-only scoring.
         """
         self.sober_ear = sober_ear_baseline
         self.sober_saccade = sober_saccade_baseline
@@ -99,6 +112,9 @@ class ImpairmentClassifier:
         self.ingress_reason: str = ""
         self.pitch_baseline: float = 0.0
         self.roll_baseline: float = 0.0
+        self.strict_schema = strict_schema
+        self._schema_mismatch_logged = False
+        self._schema_version_warned = False
 
         # Physical-time ML window configuration
         self.fps: float = float(max(fps, 1.0))
@@ -138,10 +154,34 @@ class ImpairmentClassifier:
                 if isinstance(data, dict):
                     self._ml_model = data.get("model", None)
                     self._ml_feature_names = list(data.get("feature_names", []))
+                    artifact_version = data.get("schema_version")
                 else:
                     self._ml_model = data
                     self._ml_feature_names = []
-                logger.info("[DMS Classifier] Loaded ML model from %s (%d features)", model_path, len(self._ml_feature_names))
+                    artifact_version = None
+
+                if self._ml_model is not None:
+                    available_features = self._get_available_summary_features()
+                    try:
+                        self._validate_model_schema(
+                            self._ml_feature_names,
+                            available_features=available_features,
+                            artifact_version=artifact_version,
+                        )
+                        logger.info(
+                            "[DMS Classifier] Loaded ML model from %s (%d features)",
+                            model_path,
+                            len(self._ml_feature_names),
+                        )
+                    except ValueError as schema_err:
+                        if self.strict_schema:
+                            self._ml_model = None
+                            raise
+                        logger.warning("[DMS Classifier] Disabling incompatible ML model: %s", schema_err)
+                        self._ml_model = None
+                        self._ml_feature_names = []
+            except ValueError:
+                raise
             except Exception as e:
                 logger.warning("[DMS Classifier] Failed to load ML model from %s: %s", model_path, e)
 
@@ -157,6 +197,72 @@ class ImpairmentClassifier:
                     self._ml_model.predict(dummy_x)
             except Exception as exc:
                 logger.debug("[DMS Classifier] ML model warm-up skipped: %s", exc)
+
+    @staticmethod
+    def _get_available_summary_features() -> Optional[List[str]]:
+        """Enumerate summary feature names produced by the runtime ML feature pipeline."""
+        try:
+            from train_baseline import compute_window_summary_features
+            from pipeline.training_buffer import TrainingBuffer
+
+            dummy_win = np.zeros(
+                (1, 1, len(TrainingBuffer.EXTENDED_FEATURE_NAMES)),
+                dtype=np.float32,
+            )
+            _, summary_names = compute_window_summary_features(
+                dummy_win,
+                TrainingBuffer.EXTENDED_FEATURE_NAMES,
+                apply_subject_deltas=False,
+            )
+            return list(summary_names)
+        except Exception as exc:
+            logger.debug("[DMS Classifier] Could not enumerate available ML features: %s", exc)
+            return None
+
+    def _validate_model_schema(
+        self,
+        expected_features,
+        available_features=None,
+        artifact_version=None,
+    ) -> None:
+        """Validate loaded ML artifact feature names and schema version."""
+        if not expected_features:
+            raise ValueError("ML model artifact expected_features list is empty.")
+
+        seen = set()
+        duplicates = []
+        for feat in expected_features:
+            if feat in seen and feat not in duplicates:
+                duplicates.append(feat)
+            seen.add(feat)
+        if duplicates:
+            raise ValueError(f"ML model schema contains duplicate feature names: {duplicates}")
+
+        if artifact_version is None:
+            if not self._schema_version_warned:
+                logger.warning(
+                    "[DMS Classifier] Legacy ML model has no schema_version metadata (runtime expects %s).",
+                    MODEL_SCHEMA_VERSION,
+                )
+                self._schema_version_warned = True
+        elif artifact_version != MODEL_SCHEMA_VERSION:
+            msg = (
+                f"ML model schema_version mismatch: artifact={artifact_version!r}, "
+                f"runtime={MODEL_SCHEMA_VERSION!r}"
+            )
+            if self.strict_schema:
+                raise ValueError(msg)
+            if not self._schema_version_warned:
+                logger.warning("[DMS Classifier] %s", msg)
+                self._schema_version_warned = True
+
+        if available_features is not None:
+            available_set = set(available_features)
+            missing = [feat for feat in expected_features if feat not in available_set]
+            if missing:
+                raise ValueError(
+                    f"ML model expects missing/unknown features ({len(missing)}): {missing}"
+                )
 
     def reset(self):
         """Reset temporal state and ML frame buffer."""
@@ -204,14 +310,32 @@ class ImpairmentClassifier:
                     win_3d, TrainingBuffer.EXTENDED_FEATURE_NAMES, apply_subject_deltas=False
                 )
 
-                if self._ml_feature_names:
-                    feat_map = {fn: idx for idx, fn in enumerate(summary_names)}
-                    X_aligned = np.zeros((1, len(self._ml_feature_names)), dtype=np.float32)
-                    for j, target_fn in enumerate(self._ml_feature_names):
-                        if target_fn in feat_map:
-                            X_aligned[0, j] = feat_2d[0, feat_map[target_fn]]
-                else:
-                    X_aligned = feat_2d
+                feat_map = {fn: float(feat_2d[0, idx]) for idx, fn in enumerate(summary_names)}
+                if not self._ml_feature_names:
+                    msg = "ML model has empty feature_names schema"
+                    if self.strict_schema:
+                        raise ValueError(msg)
+                    if not self._schema_mismatch_logged:
+                        logger.warning("[DMS Classifier] %s — returning None (rule-only fallback).", msg)
+                        self._schema_mismatch_logged = True
+                    self._last_ml_prob = None
+                    return None
+
+                missing = [target_fn for target_fn in self._ml_feature_names if target_fn not in feat_map]
+                if missing:
+                    msg = f"ML model expects missing/unknown features ({len(missing)}): {missing}"
+                    if self.strict_schema:
+                        raise ValueError(msg)
+                    if not self._schema_mismatch_logged:
+                        logger.warning("[DMS Classifier] %s — returning None (rule-only fallback).", msg)
+                        self._schema_mismatch_logged = True
+                    self._last_ml_prob = None
+                    return None
+
+                X_aligned = np.array(
+                    [[feat_map[target_fn] for target_fn in self._ml_feature_names]],
+                    dtype=np.float32,
+                )
 
                 if hasattr(self._ml_model, "predict_proba"):
                     probs = self._ml_model.predict_proba(X_aligned)
@@ -223,6 +347,10 @@ class ImpairmentClassifier:
 
                 if prob is not None:
                     self._last_ml_prob = prob
+            except ValueError:
+                if self.strict_schema:
+                    raise
+                return None
             except Exception as e:
                 logger.debug("[DMS Classifier] ML inference error: %s", e)
 

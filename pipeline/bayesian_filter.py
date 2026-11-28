@@ -1,17 +1,17 @@
-"""Sequential Bayesian Evidence Accumulator & Wald SPRT Filter.
+"""SPRT-inspired heuristic temporal evidence accumulator (unvalidated research prototype; not ISO 26262 certified).
 
-Complies with ISO 26262 ASIL-B/D functional safety guidelines for non-intrusive automotive lockouts.
-Prevents false-positive engine lockouts caused by transient noise (bumps, yawns, sunlight glare)
-by requiring sequential accumulation of independent involuntary physiological evidence over time.
+Produces a temporal confidence index in [0, 1] rather than a clinically calibrated probability.
+Prevents false-positive lockouts caused by transient noise (bumps, yawns, sunlight glare)
+by requiring sequential accumulation of involuntary physiological evidence over time.
 
 Key Functional Principles:
-  1. Prior Odds: Assumes an initial sober prior P(Impaired) = 0.01 (log-odds ≈ -4.60).
-  2. Likelihood Updates: Updates log-odds sequentially using likelihood ratios derived from
-     unfakeable Section A involuntary physiological signals (GEN, pursuit fragmentation,
+  1. Baseline Index: Starts at a configurable baseline prior index (default 0.01, log-odds ≈ -4.60).
+  2. Evidence Updates: Updates log-odds sequentially using heuristic likelihood ratios derived from
+     Section A involuntary physiological signals (GEN, pursuit fragmentation,
      sluggish eyelid upstroke, lack of convergence).
-  3. Evidence Decay / Forgetting: When normal physiology is observed, evidence decays toward sober.
-  4. Confirmation Horizon: Lockout interlock is only armed when posterior probability P >= 0.999
-     (99.9% certainty) is sustained continuously for >= 15.0 seconds.
+  3. Evidence Decay / Forgetting: When normal physiology is observed, accumulated log-odds decay toward baseline.
+  4. Confirmation Horizon: Lockout interlock is only armed when the temporal confidence index >= 0.999
+     is sustained continuously for >= 15.0 seconds.
 """
 from dataclasses import dataclass
 from typing import Any, Optional
@@ -22,12 +22,12 @@ from pipeline.classifier import ImpairmentAssessment
 
 @dataclass
 class BayesianState:
-    """Diagnostic state of the Bayesian Evidence Filter."""
-    posterior_probability: float = 0.01      # P(Impaired | history), range [0, 1]
+    """Diagnostic state of the SPRT-inspired heuristic temporal evidence accumulator."""
+    posterior_probability: float = 0.01      # Temporal confidence index (heuristic, uncalibrated), range [0, 1]
     log_odds: float = -4.60                  # Current accumulated log-odds
-    sustained_high_confidence_s: float = 0.0 # Consecutive seconds P >= 0.999
-    lockout_confirmed: bool = False          # True ONLY when P >= 0.999 for >= 15.0s
-    advisory_warning: bool = False           # True when P >= 0.85 (pre-lockout alert)
+    sustained_high_confidence_s: float = 0.0 # Consecutive seconds index >= 0.999
+    lockout_confirmed: bool = False          # True ONLY when index >= 0.999 for >= 15.0s
+    advisory_warning: bool = False           # True when index >= 0.85 (pre-lockout alert)
     status_summary: str = ""                 # Human-readable status summary
 
 
@@ -35,21 +35,23 @@ BayesianFilterState = BayesianState
 
 
 class BayesianEvidenceAccumulator:
-    """Sequential Bayesian probability accumulator implementing Wald's Sequential Probability Ratio Test."""
+    """SPRT-inspired heuristic temporal evidence accumulator (unvalidated research prototype; not ISO 26262 certified)."""
 
     def __init__(self,
                  prior_prob: float = 0.01,
                  lockout_threshold_prob: float = 0.999,
                  lockout_sustained_sec: float = 15.0,
                  warning_threshold_prob: float = 0.85,
-                 decay_rate_per_sec: float = 0.40):
+                 decay_rate_per_sec: float = 0.40,
+                 min_update_interval_sec: float = 0.0):
         """
         Args:
-            prior_prob: Initial prior probability of impairment P0 (default 1%).
-            lockout_threshold_prob: Posterior probability required for lockout (default 99.9%).
+            prior_prob: Initial baseline temporal confidence index (default 0.01).
+            lockout_threshold_prob: Temporal confidence index required for lockout (default 0.999).
             lockout_sustained_sec: Sustained duration at/above threshold required to confirm lockout.
             warning_threshold_prob: Advisory threshold for visual/auditory chime.
-            decay_rate_per_sec: Log-odds decay toward sober when normal physiology is observed.
+            decay_rate_per_sec: Log-odds decay toward baseline when normal physiology is observed.
+            min_update_interval_sec: Minimum elapsed seconds between evidence updates to guard against correlated frames.
         """
         self.prior_prob = np.clip(prior_prob, 1e-4, 0.50)
         self.initial_log_odds = float(np.log(self.prior_prob / (1.0 - self.prior_prob)))
@@ -58,11 +60,14 @@ class BayesianEvidenceAccumulator:
         self.lockout_sustained_sec = lockout_sustained_sec
         self.warning_threshold_prob = warning_threshold_prob
         self.decay_rate_per_sec = decay_rate_per_sec
+        self.min_update_interval_sec = max(0.0, float(min_update_interval_sec))
 
         # High-water / sustained timing tracking
         self._sustained_time_s: float = 0.0
         self._sober_recovery_time_s: float = 0.0
         self._last_timestamp: Optional[float] = None
+        self._last_evidence_timestamp: Optional[float] = None
+        self._last_decision: Optional[BayesianState] = None
         self._lockout_armed: bool = False
 
     def reset(self) -> None:
@@ -71,12 +76,14 @@ class BayesianEvidenceAccumulator:
         self._sustained_time_s = 0.0
         self._sober_recovery_time_s = 0.0
         self._last_timestamp = None
+        self._last_evidence_timestamp = None
+        self._last_decision = None
         self._lockout_armed = False
 
     @property
     def posterior(self) -> float:
-        """Current posterior probability of impairment P(Impaired | evidence)."""
-        # P = 1 / (1 + exp(-log_odds))
+        """Current heuristic temporal confidence index in [0, 1] (not a clinically calibrated probability)."""
+        # index = 1 / (1 + exp(-log_odds))
         return float(1.0 / (1.0 + np.exp(-np.clip(self.log_odds, -20.0, 20.0))))
 
     @property
@@ -207,7 +214,7 @@ class BayesianEvidenceAccumulator:
         timestamp: float,
         features: Optional[Any] = None,
     ) -> BayesianState:
-        """Update Bayesian evidence with assessment from the current frame/window.
+        """Update heuristic temporal evidence with assessment from the current frame/window.
 
         Args:
             assessment: Diagnostic output from ImpairmentClassifier.
@@ -220,16 +227,25 @@ class BayesianEvidenceAccumulator:
         if getattr(assessment, "classification", None) == "INSUFFICIENT_DATA":
             return self.skip_unobserved(timestamp)
 
-        if self._last_timestamp is None:
+        if (
+            self.min_update_interval_sec > 0.0
+            and self._last_evidence_timestamp is not None
+            and self._last_decision is not None
+            and (timestamp - self._last_evidence_timestamp) < self.min_update_interval_sec
+        ):
+            return self._last_decision
+
+        if self._last_evidence_timestamp is None:
             self._last_timestamp = timestamp
             dt = 0.033
         else:
-            raw_dt = float(timestamp - self._last_timestamp)
+            raw_dt = float(timestamp - self._last_evidence_timestamp)
             self._last_timestamp = timestamp
             if raw_dt <= 0.0:
                 dt = 1e-4
             else:
-                dt = min(raw_dt, 0.25)
+                max_dt = max(0.25, self.min_update_interval_sec * 2.0)
+                dt = min(raw_dt, max_dt)
 
         delta_l = self._compute_frame_llr(assessment, dt=dt, features=features)
 
@@ -238,7 +254,7 @@ class BayesianEvidenceAccumulator:
 
         current_p = self.posterior
 
-        # Check sustained duration for ISO 26262 lockout confirmation
+        # Check sustained duration for lockout confirmation
         if self._lockout_armed:
             # Latched state: Once confirmed, lockout remains latched across subsequent frames
             # to prevent a driver from clearing an armed interlock by briefly opening eyes or glancing.
@@ -261,7 +277,7 @@ class BayesianEvidenceAccumulator:
         elif advisory:
             status = f"IMPAIRMENT WARNING (P={current_p*100:.1f}%, confirming... {self._sustained_time_s:.1f}/{self.lockout_sustained_sec:.0f}s)"
 
-        return BayesianState(
+        result = BayesianState(
             posterior_probability=current_p,
             log_odds=self.log_odds,
             sustained_high_confidence_s=float(self._sustained_time_s),
@@ -269,12 +285,15 @@ class BayesianEvidenceAccumulator:
             advisory_warning=advisory,
             status_summary=status
         )
+        self._last_evidence_timestamp = timestamp
+        self._last_decision = result
+        return result
 
     def unlatch(self, park_gear_confirmed: bool = False) -> bool:
         """Unlatch an armed lockout state.
 
-        Per ISO 26262 ASIL-D functional safety, unlatching an automotive engine lockout
-        requires explicit confirmation that the vehicle is in PARK gear or engine is cycled off.
+        Unlatching an armed lockout requires explicit confirmation that the vehicle
+        is in PARK gear or the engine is cycled off.
 
         Args:
             park_gear_confirmed: Must be True (e.g. from vehicle CAN bus) to release latch.

@@ -401,3 +401,19 @@ def test_live_mic_sober_phone_audio_rejected_when_jitter_is_low():
     assert feat.voice_impairment_score <= 35.0
 
 
+def test_live_stream_lip_gate_blocks_acoustic_only_speech():
+    """Verify live stream mode enforces lip-sync AV gating and blocks acoustic-only speech."""
+    extractor = AudioIntoxicationExtractor(sample_rate=16000)
+    extractor._stream = object()
+    sr = 16000
+    t = np.arange(int(1.5 * sr)) / sr
+    pcm = (0.15 * np.sin(2 * np.pi * 150.0 * t) + 0.15 * np.sin(2 * np.pi * 300.0 * t)).astype(np.float32)
+
+    feat = extractor.analyze_pcm_window(pcm, visual_speech_active=False, timestamp=1.5)
+    assert feat.av_speech_gated is False
+    assert feat.audio_valid is False
+    assert feat.voice_slurred_detected is False
+    assert feat.voice_impairment_score == 0.0
+
+
+

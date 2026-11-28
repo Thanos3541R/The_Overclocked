@@ -13,6 +13,7 @@ Outputs:
 import argparse
 import glob
 import json
+import logging
 import os
 import sys
 import warnings
@@ -33,8 +34,12 @@ from sklearn.metrics import (
     recall_score,
     roc_auc_score,
 )
-from sklearn.model_selection import GroupKFold, StratifiedGroupKFold, StratifiedKFold
+from sklearn.model_selection import GroupKFold, GroupShuffleSplit, StratifiedGroupKFold, StratifiedKFold
 from sklearn.inspection import permutation_importance
+
+from config import MODEL_SCHEMA_VERSION
+
+logger = logging.getLogger(__name__)
 
 try:
     from xgboost import XGBClassifier
@@ -744,6 +749,25 @@ def downsample_majority_by_subject(
     return X_train[selected_indices], y_train[selected_indices]
 
 
+def _compute_classification_metrics(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    threshold: float = 0.50,
+) -> Dict[str, float]:
+    """Compute standard binary classification metrics at the given probability threshold."""
+    preds = (probs >= threshold).astype(int)
+    tn, fp, _, _ = confusion_matrix(y_true, preds, labels=[0, 1]).ravel()
+    return {
+        "roc_auc": float(roc_auc_score(y_true, probs)),
+        "pr_auc": float(average_precision_score(y_true, probs)),
+        "sensitivity": float(recall_score(y_true, preds, zero_division=0)),
+        "specificity": float(tn / max(1, tn + fp)),
+        "f1_score": float(f1_score(y_true, preds, zero_division=0)),
+        "accuracy": float(accuracy_score(y_true, preds)),
+        "balanced_accuracy": float(balanced_accuracy_score(y_true, preds)),
+    }
+
+
 def train_and_evaluate(
     X: np.ndarray,
     y: np.ndarray,
@@ -753,16 +777,58 @@ def train_and_evaluate(
     scale_pos_weight: Optional[float] = None,
     use_xgboost: bool = True,
     random_state: int = 42
-) -> Dict:
-    """Execute strict GroupKFold cross-validation preventing subject data leakage."""
+) -> Tuple[Dict, object]:
+    """Execute strict subject-independent holdout split and StratifiedGroupKFold CV."""
     unique_subjects = np.unique(subjects)
-    actual_splits = min(n_splits, len(unique_subjects))
-    if actual_splits < 2:
-        raise ValueError(f"Need at least 2 distinct subjects for GroupKFold validation, got {len(unique_subjects)}.")
+    n_unique_subjects = len(unique_subjects)
+    if n_unique_subjects < 2:
+        raise ValueError(f"Need at least 2 distinct subjects for GroupKFold validation, got {n_unique_subjects}.")
 
-    # Calculate class weight ratio if not explicitly supplied
-    n_pos = int(np.sum(y == 1))
-    n_neg = int(np.sum(y == 0))
+    # Partition unique subjects into 80% development / 20% unseen holdout test subjects
+    has_holdout = False
+    dev_idx = np.arange(len(y))
+    test_idx = np.array([], dtype=int)
+
+    if n_unique_subjects >= 5:
+        gss = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=42)
+        cand_dev_idx, cand_test_idx = next(gss.split(X, y, groups=subjects))
+        if len(np.unique(y[cand_dev_idx])) >= 2 and len(np.unique(y[cand_test_idx])) >= 2:
+            has_holdout = True
+            dev_idx = cand_dev_idx
+            test_idx = cand_test_idx
+        else:
+            msg = (
+                "Holdout split skipped: GroupShuffleSplit did not preserve both classes in both splits "
+                f"(dev_classes={np.unique(y[cand_dev_idx]).tolist()}, test_classes={np.unique(y[cand_test_idx]).tolist()}). "
+                "Setting holdout_test_metrics=None."
+            )
+            logger.warning(msg)
+            print(f"[WARNING] {msg}")
+    else:
+        msg = (
+            f"Holdout split skipped: need >= 5 unique subjects for 80/20 holdout split, got {n_unique_subjects}. "
+            "Setting holdout_test_metrics=None."
+        )
+        logger.warning(msg)
+        print(f"[WARNING] {msg}")
+
+    X_dev, y_dev, subjects_dev = X[dev_idx], y[dev_idx], subjects[dev_idx]
+    X_test, y_test, subjects_test = X[test_idx], y[test_idx], subjects[test_idx]
+
+    unique_dev_subjects = np.unique(subjects_dev)
+    n_pos_dev_subs = len(np.unique(subjects_dev[y_dev == 1]))
+    n_neg_dev_subs = len(np.unique(subjects_dev[y_dev == 0]))
+    min_class_dev_subs = min(n_pos_dev_subs, n_neg_dev_subs)
+
+    actual_splits = min(n_splits, len(unique_dev_subjects))
+    if min_class_dev_subs >= 2 and min_class_dev_subs < actual_splits:
+        actual_splits = min_class_dev_subs
+    if actual_splits < 2:
+        raise ValueError(f"Need at least 2 distinct development subjects for GroupKFold validation, got {len(unique_dev_subjects)}.")
+
+    # Calculate class weight ratio if not explicitly supplied (development subjects only)
+    n_pos = int(np.sum(y_dev == 1))
+    n_neg = int(np.sum(y_dev == 0))
     if scale_pos_weight is None:
         computed_scale = float(n_neg / max(1, n_pos))
     else:
@@ -770,8 +836,8 @@ def train_and_evaluate(
 
     sgkf = StratifiedGroupKFold(n_splits=actual_splits)
     try:
-        splits = list(sgkf.split(X, y, groups=subjects))
-        has_single_class_fold = any(len(np.unique(y[val_idx])) < 2 for _, val_idx in splits)
+        splits = list(sgkf.split(X_dev, y_dev, groups=subjects_dev))
+        has_single_class_fold = any(len(np.unique(y_dev[val_idx])) < 2 for _, val_idx in splits)
     except Exception:
         has_single_class_fold = True
         splits = []
@@ -779,18 +845,18 @@ def train_and_evaluate(
     if has_single_class_fold or len(splits) == 0:
         raise ValueError("StratifiedGroupKFold produced a single-class validation fold; refusing to fall back to row-level StratifiedKFold to prevent subject leakage.")
 
-    oof_preds = np.zeros(len(y), dtype=np.float32)
-    oof_probs = np.zeros(len(y), dtype=np.float32)
+    oof_preds = np.zeros(len(y_dev), dtype=np.float32)
+    oof_probs = np.zeros(len(y_dev), dtype=np.float32)
     fold_metrics = []
 
-    print(f"\n--- Stratified Validation (K={actual_splits}, Unique Subjects={len(unique_subjects)}) ---")
-    print(f"Dataset: Total Windows={len(y)}, Sober={n_neg}, Impaired={n_pos} (scale_pos_weight={computed_scale:.2f})")
+    print(f"\n--- Stratified Validation on Development Set (K={actual_splits}, Dev Subjects={len(unique_dev_subjects)}, Holdout Subjects={len(np.unique(subjects_test)) if has_holdout else 0}) ---")
+    print(f"Development Dataset: Total Windows={len(y_dev)}, Sober={n_neg}, Impaired={n_pos} (scale_pos_weight={computed_scale:.2f})")
 
     models = []
     for fold, (train_idx, val_idx) in enumerate(splits):
-        X_train, y_train = X[train_idx], y[train_idx]
-        X_val, y_val = X[val_idx], y[val_idx]
-        val_subjects = np.unique(subjects[val_idx])
+        X_train, y_train = X_dev[train_idx], y_dev[train_idx]
+        X_val, y_val = X_dev[val_idx], y_dev[val_idx]
+        val_subjects = np.unique(subjects_dev[val_idx])
 
         n_pos_train = int(np.sum(y_train == 1))
         n_neg_train = int(np.sum(y_train == 0))
@@ -798,7 +864,7 @@ def train_and_evaluate(
         # Check if majority downsampling is needed (when n_neg_train > 1.5 * n_pos_train)
         if n_neg_train > 1.5 * n_pos_train and n_pos_train > 0:
             X_train_fold, y_train_fold, train_fold_subjects = downsample_majority_by_subject(
-                X_train, y_train, train_subjects=subjects[train_idx], target_ratio=1.25, random_state=random_state + fold, return_subjects=True
+                X_train, y_train, train_subjects=subjects_dev[train_idx], target_ratio=1.25, random_state=random_state + fold, return_subjects=True
             )
             fold_scale = 1.0
             fold_class_weight = "balanced"
@@ -810,13 +876,13 @@ def train_and_evaluate(
             # In-fold minority oversampling only if severe imbalance (< 0.40)
             if imbalance_ratio < 0.40 and min_fold_samples > 0:
                 X_train_fold, y_train_fold, train_fold_subjects = augment_minority_windows_in_fold(
-                    X_train, y_train, random_state=random_state + fold, train_subjects=subjects[train_idx], return_subjects=True
+                    X_train, y_train, random_state=random_state + fold, train_subjects=subjects_dev[train_idx], return_subjects=True
                 )
                 fold_scale = 1.0
                 fold_class_weight = None
             else:
                 X_train_fold, y_train_fold = X_train, y_train
-                train_fold_subjects = subjects[train_idx]
+                train_fold_subjects = subjects_dev[train_idx]
                 fold_scale = computed_scale
                 fold_class_weight = "balanced" if computed_scale != 1.0 else None
 
@@ -889,17 +955,11 @@ def train_and_evaluate(
 
         print(f"Fold {fold+1}: Val Subjects={list(val_subjects)} | ROC-AUC={roc:.3f}, PR-AUC={pr_auc:.3f}, Sens={sens:.3f}, Spec={spec:.3f}")
 
-    # Aggregate Out-Of-Fold (OOF) Metrics (Threshold = 0.50 default)
-    overall_roc = float(roc_auc_score(y, oof_probs))
-    overall_pr = float(average_precision_score(y, oof_probs))
-    overall_sens = float(recall_score(y, oof_preds, zero_division=0))
-    tn, fp, fn, tp = confusion_matrix(y, oof_preds, labels=[0, 1]).ravel()
-    overall_spec = float(tn / max(1, tn + fp))
-    overall_f1 = float(f1_score(y, oof_preds, zero_division=0))
-    overall_acc = float(accuracy_score(y, oof_preds))
-    overall_bal_acc = float(balanced_accuracy_score(y, oof_preds))
+    # Aggregate Out-Of-Fold (OOF) CV Metrics on development subjects (Threshold = 0.50 default)
+    cv_metrics = _compute_classification_metrics(y_dev, oof_probs, threshold=0.50)
 
-    # Optimal probability threshold calibration (maximizing Youden's J = sensitivity + specificity - 1.0)
+    # Optimal probability threshold calibration strictly on development OOF predictions
+    # (maximizing Youden's J = sensitivity + specificity - 1.0)
     threshold_candidates = np.linspace(0.10, 0.85, 76)
     best_thresh = 0.50
     best_j = -2.0
@@ -910,17 +970,28 @@ def train_and_evaluate(
 
     for th in threshold_candidates:
         th_preds = (oof_probs >= th).astype(int)
-        sens = float(recall_score(y, th_preds, zero_division=0))
-        tn_th, fp_th, _, _ = confusion_matrix(y, th_preds, labels=[0, 1]).ravel()
+        sens = float(recall_score(y_dev, th_preds, zero_division=0))
+        tn_th, fp_th, _, _ = confusion_matrix(y_dev, th_preds, labels=[0, 1]).ravel()
         spec = float(tn_th / max(1, tn_th + fp_th))
         youden_j = sens + spec - 1.0
         if youden_j > best_j:
             best_j = youden_j
             best_thresh = float(th)
-            best_f1 = float(f1_score(y, th_preds, zero_division=0))
-            best_bal_acc = float(balanced_accuracy_score(y, th_preds))
+            best_f1 = float(f1_score(y_dev, th_preds, zero_division=0))
+            best_bal_acc = float(balanced_accuracy_score(y_dev, th_preds))
             best_sens = sens
             best_spec = spec
+
+    cv_metrics["n_samples"] = int(len(y_dev))
+    cv_metrics["n_subjects"] = int(len(unique_dev_subjects))
+    cv_metrics["n_splits"] = int(actual_splits)
+    cv_metrics["optimal_threshold"] = {
+        "threshold": round(best_thresh, 3),
+        "f1_score": round(best_f1, 4),
+        "balanced_accuracy": round(best_bal_acc, 4),
+        "sensitivity": round(best_sens, 4),
+        "specificity": round(best_spec, 4),
+    }
 
     # Feature Importance estimation
     top_features = []
@@ -954,8 +1025,8 @@ def train_and_evaluate(
         has_fi = True
 
     if not has_fi:
-        pos_idx = np.where(y == 1)[0]
-        neg_idx = np.where(y == 0)[0]
+        pos_idx = np.where(y_dev == 1)[0]
+        neg_idx = np.where(y_dev == 0)[0]
         rng_eval = np.random.RandomState(random_state)
         n_pos_sub = min(len(pos_idx), 100)
         n_neg_sub = min(len(neg_idx), 100)
@@ -964,8 +1035,8 @@ def train_and_evaluate(
         eval_idx = np.concatenate([sub_pos, sub_neg])
         rng_eval.shuffle(eval_idx)
 
-        X_eval = X[eval_idx]
-        y_eval = y[eval_idx]
+        X_eval = X_dev[eval_idx]
+        y_eval = y_dev[eval_idx]
 
         importances_mean = None
         if len(np.unique(y_eval)) > 1:
@@ -978,13 +1049,13 @@ def train_and_evaluate(
                 importances_mean = None
 
         if importances_mean is None or np.max(importances_mean) <= 0.0:
-            cohens_d = np.zeros(X.shape[1], dtype=np.float32)
-            pos_mask = (y == 1)
-            neg_mask = (y == 0)
+            cohens_d = np.zeros(X_dev.shape[1], dtype=np.float32)
+            pos_mask = (y_dev == 1)
+            neg_mask = (y_dev == 0)
             if np.any(pos_mask) and np.any(neg_mask):
-                for j in range(X.shape[1]):
-                    x_pos = X[pos_mask, j]
-                    x_neg = X[neg_mask, j]
+                for j in range(X_dev.shape[1]):
+                    x_pos = X_dev[pos_mask, j]
+                    x_neg = X_dev[neg_mask, j]
                     v_pos = np.nanvar(x_pos)
                     v_neg = np.nanvar(x_neg)
                     pooled_sd = np.sqrt((v_pos + v_neg) / 2.0)
@@ -999,48 +1070,22 @@ def train_and_evaluate(
                 "importance": float(importances_mean[idx])
             })
 
-    results = {
-        "n_samples": int(len(y)),
-        "n_features": int(X.shape[1]),
-        "n_subjects": int(len(unique_subjects)),
-        "model_type": "CalibratedClassifierCV(XGBClassifier)" if (_HAVE_XGB and use_xgboost) else "CalibratedClassifierCV(HistGradientBoostingClassifier)",
-        "scale_pos_weight": computed_scale,
-        "oof_metrics": {
-            "roc_auc": overall_roc,
-            "pr_auc": overall_pr,
-            "sensitivity": overall_sens,
-            "specificity": overall_spec,
-            "f1_score": overall_f1,
-            "accuracy": overall_acc,
-            "balanced_accuracy": overall_bal_acc,
-            "optimal_threshold": {
-                "threshold": round(best_thresh, 3),
-                "f1_score": round(best_f1, 4),
-                "balanced_accuracy": round(best_bal_acc, 4),
-                "sensitivity": round(best_sens, 4),
-                "specificity": round(best_spec, 4),
-            },
-        },
-        "fold_metrics": fold_metrics,
-        "top_features": top_features,
-    }
-
-    # Retrain final calibrated model on all data for deployment
+    # Fit final calibrated model strictly on the 80% development subjects
     if n_neg > 1.5 * n_pos and n_pos > 0:
         X_final_aug, y_final_aug, final_subjects = downsample_majority_by_subject(
-            X, y, train_subjects=subjects, target_ratio=1.25, random_state=random_state, return_subjects=True
+            X_dev, y_dev, train_subjects=subjects_dev, target_ratio=1.25, random_state=random_state, return_subjects=True
         )
         final_scale = 1.0
         final_class_weight = "balanced"
     elif min(n_pos, n_neg) / max(n_pos, n_neg, 1) < 0.40 and min(n_pos, n_neg) > 0:
         X_final_aug, y_final_aug, final_subjects = augment_minority_windows_in_fold(
-            X, y, random_state=random_state, train_subjects=subjects, return_subjects=True
+            X_dev, y_dev, random_state=random_state, train_subjects=subjects_dev, return_subjects=True
         )
         final_scale = 1.0
         final_class_weight = None
     else:
-        X_final_aug, y_final_aug = X, y
-        final_subjects = subjects
+        X_final_aug, y_final_aug = X_dev, y_dev
+        final_subjects = subjects_dev
         final_scale = computed_scale
         final_class_weight = "balanced" if computed_scale != 1.0 else None
 
@@ -1085,6 +1130,33 @@ def train_and_evaluate(
         final_model = base_final
 
     final_model.fit(X_final_aug, y_final_aug)
+
+    # Evaluate once on untouched 20% holdout subjects at the CV-selected threshold
+    holdout_test_metrics = None
+    if has_holdout:
+        test_probs = final_model.predict_proba(X_test)[:, 1]
+        holdout_test_metrics = _compute_classification_metrics(y_test, test_probs, threshold=best_thresh)
+        holdout_subjects = [str(s) for s in np.unique(subjects_test)]
+        holdout_test_metrics["n_samples"] = int(len(y_test))
+        holdout_test_metrics["n_subjects"] = int(len(holdout_subjects))
+        holdout_test_metrics["holdout_subjects"] = holdout_subjects
+        holdout_test_metrics["threshold"] = round(best_thresh, 3)
+
+    results = {
+        "schema_version": MODEL_SCHEMA_VERSION,
+        "n_samples": int(len(y)),
+        "n_dev_samples": int(len(y_dev)),
+        "n_features": int(X.shape[1]),
+        "n_subjects": int(n_unique_subjects),
+        "n_dev_subjects": int(len(unique_dev_subjects)),
+        "model_type": "CalibratedClassifierCV(XGBClassifier)" if (_HAVE_XGB and use_xgboost) else "CalibratedClassifierCV(HistGradientBoostingClassifier)",
+        "scale_pos_weight": computed_scale,
+        "cv_metrics": cv_metrics,
+        "oof_metrics": dict(cv_metrics),
+        "holdout_test_metrics": holdout_test_metrics,
+        "fold_metrics": fold_metrics,
+        "top_features": top_features,
+    }
 
     return results, final_model
 
@@ -1169,14 +1241,29 @@ def main():
     print("           OVERALL CROSS-VALIDATION RESULTS             ")
     print("========================================================")
     print(f"Model Type:         {results['model_type']}")
-    print(f"Subjects Evaluated: {results['n_subjects']}")
-    print(f"Windows Total:      {results['n_samples']}")
-    print(f"ROC-AUC:            {results['oof_metrics']['roc_auc']:.4f}")
-    print(f"PR-AUC:             {results['oof_metrics']['pr_auc']:.4f}")
-    print(f"Sensitivity:        {results['oof_metrics']['sensitivity']*100:.2f}%")
-    print(f"Specificity:        {results['oof_metrics']['specificity']*100:.2f}%")
-    print(f"Balanced Accuracy:  {results['oof_metrics']['balanced_accuracy']*100:.2f}%")
-    print(f"F1-Score:           {results['oof_metrics']['f1_score']:.4f}")
+    print(f"Schema Version:     {results['schema_version']}")
+    print(f"Subjects Total:     {results['n_subjects']} (Dev={results['n_dev_subjects']})")
+    print(f"Windows Total:      {results['n_samples']} (Dev={results['n_dev_samples']})")
+    print(f"CV ROC-AUC:         {results['cv_metrics']['roc_auc']:.4f}")
+    print(f"CV PR-AUC:          {results['cv_metrics']['pr_auc']:.4f}")
+    print(f"CV Sensitivity:     {results['cv_metrics']['sensitivity']*100:.2f}%")
+    print(f"CV Specificity:     {results['cv_metrics']['specificity']*100:.2f}%")
+    print(f"CV Balanced Acc:    {results['cv_metrics']['balanced_accuracy']*100:.2f}%")
+    print(f"CV F1-Score:        {results['cv_metrics']['f1_score']:.4f}")
+    print(f"CV Opt Threshold:   {results['cv_metrics']['optimal_threshold']['threshold']:.3f}")
+    if results.get("holdout_test_metrics") is not None:
+        hm = results["holdout_test_metrics"]
+        print("--------------------------------------------------------")
+        print(f"HOLDOUT TEST RESULTS ({hm['n_subjects']} unseen subjects, {hm['n_samples']} windows @ th={hm['threshold']:.3f}):")
+        print(f"Holdout ROC-AUC:    {hm['roc_auc']:.4f}")
+        print(f"Holdout PR-AUC:     {hm['pr_auc']:.4f}")
+        print(f"Holdout Sensitivity:{hm['sensitivity']*100:.2f}%")
+        print(f"Holdout Specificity:{hm['specificity']*100:.2f}%")
+        print(f"Holdout BalancedAcc:{hm['balanced_accuracy']*100:.2f}%")
+        print(f"Holdout F1-Score:   {hm['f1_score']:.4f}")
+    else:
+        print("--------------------------------------------------------")
+        print("HOLDOUT TEST RESULTS: None (insufficient subjects/classes for 80/20 split)")
     print("--------------------------------------------------------")
     print("Top Discriminating Features:")
     for i, item in enumerate(results["top_features"][:10]):
@@ -1186,7 +1273,15 @@ def main():
     # Save artifacts
     out_model_path = Path(args.output_model)
     out_model_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump({"model": final_model, "feature_names": flat_feature_names, "results": results}, out_model_path)
+    joblib.dump(
+        {
+            "model": final_model,
+            "schema_version": MODEL_SCHEMA_VERSION,
+            "feature_names": list(flat_feature_names),
+            "results": results,
+        },
+        out_model_path,
+    )
     print(f"\nTrained model exported to: {out_model_path}")
 
     out_report_path = Path(args.report_path)

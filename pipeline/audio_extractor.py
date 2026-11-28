@@ -1,7 +1,8 @@
 """Audio-Visual Voice Intoxication Module (Software + Hardware-Ready).
 
-Analyzes voiced acoustic biomarkers for dysarthria, phonetic slurring, glottal jitter,
-amplitude shimmer, harmonics-to-noise ratio (HNR), and formant F2 velocity.
+Analyzes voiced acoustic proxies for dysarthria, phonetic slurring, overlapping-frame
+pitch/amplitude perturbation proxies (vocal jitter/shimmer), harmonics-to-noise ratio (HNR),
+and an 850-2500 Hz power-weighted spectral-centroid transition proxy.
 Operates strictly as a secondary assist gated by audio-visual voice activity detection (AV-VAD).
 """
 import collections
@@ -30,14 +31,22 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class AudioFeatures:
-    """Acoustic biomarkers and diagnostic scores extracted from voiced speech."""
+    """Acoustic proxy features and diagnostic scores extracted from voiced speech.
+
+    Notes on proxy metrics:
+      - `vocal_jitter_pct` and `vocal_shimmer_pct` are overlapping-frame acoustic
+        perturbation proxies (32 ms frame / 16 ms hop), not clinically validated
+        glottal-cycle measurements.
+      - `formant_f2_slope_hz_ms` is an 850-2500 Hz power-weighted spectral-centroid
+        transition proxy, not LPC formant tracking.
+    """
     audio_valid: bool = False                 # True when AV-gated voiced speech is analyzed
     voice_vad_active: bool = False            # True when acoustic energy + pitch F0 (80-320 Hz) is present
     av_speech_gated: bool = False             # True when BOTH camera speech_active AND voice_vad_active are True
-    vocal_jitter_pct: float = 0.0             # Cycle-to-cycle F0 pitch period perturbation (%) [Sober < 1.0%, Impaired > 1.3%]
-    vocal_shimmer_pct: float = 0.0            # Cycle-to-cycle peak amplitude perturbation (%) [Sober < 3.8%, Impaired > 4.5%]
+    vocal_jitter_pct: float = 0.0             # Overlapping-frame acoustic pitch-period perturbation proxy (%, not clinically validated glottal-cycle measurement) [Sober < 1.0%, Impaired > 1.3%]
+    vocal_shimmer_pct: float = 0.0            # Overlapping-frame acoustic amplitude perturbation proxy (%, not clinically validated glottal-cycle measurement) [Sober < 3.8%, Impaired > 4.5%]
     vocal_hnr_db: float = 20.0                # Harmonics-to-Noise Ratio (dB) [Sober > 15 dB, Impaired < 11 dB]
-    formant_f2_slope_hz_ms: float = 25.0      # Second formant F2 transition velocity (Hz/ms) [Sober > 18, Slurred < 11]
+    formant_f2_slope_hz_ms: float = 25.0      # 850-2500 Hz power-weighted spectral-centroid transition proxy (Hz/ms, not LPC formant tracking) [Sober > 18, Slurred < 11]
     speech_pause_ratio: float = 0.20          # Unvoiced micro-pause fraction during active speech window
     voice_impairment_score: float = 0.0       # Composite 0-100 vocal intoxication score
     voice_slurred_detected: bool = False      # True when >= 2 vocal biomarkers cross impairment thresholds
@@ -53,7 +62,12 @@ class AudioFeatures:
 
 
 class AudioIntoxicationExtractor:
-    """Extracts vocal intoxication and dysarthria biomarkers from microphone or audio tracks.
+    """Extracts vocal intoxication and dysarthria acoustic proxies from microphone or audio tracks.
+
+    Computes overlapping-frame acoustic perturbation proxies (`vocal_jitter_pct` and
+    `vocal_shimmer_pct`, not clinically validated glottal-cycle measurements) and an
+    850-2500 Hz power-weighted spectral-centroid transition proxy (`formant_f2_slope_hz_ms`,
+    not LPC formant tracking), gated by consistent visual + acoustic AV-VAD.
 
     Supports three operational modes:
       Mode A: Offline or synchronized video/audio file playback (.wav or .mp4 track).
@@ -707,7 +721,7 @@ class AudioIntoxicationExtractor:
                 voiced_amps.append(float(frame_peaks[idx]))
                 voiced_autocorrs.append(min(0.995, best_val))
 
-                # Dominant F2 formant peak tracking in [850, 2500] Hz
+                # 850-2500 Hz power-weighted spectral-centroid proxy (not LPC formant tracking)
                 f2_mag = mag[idx, self._f2_mask]
                 f2_weights = f2_mag ** 2
                 w_sum = float(np.sum(f2_weights))
@@ -733,13 +747,8 @@ class AudioIntoxicationExtractor:
                 audio_rms=raw_rms,
             )
 
-        if self._stream is not None:
-            av_speech_gated = bool(
-                visual_speech_active
-                or (raw_active_rms >= 0.010 and len(voiced_periods) >= 6 and float(np.mean(voiced_autocorrs)) >= 0.40)
-            )
-        else:
-            av_speech_gated = bool(visual_speech_active and voice_vad_active)
+        # Consistent lip-sync AV gating across both live microphone and offline paths
+        av_speech_gated = bool(visual_speech_active and voice_vad_active)
 
         if not av_speech_gated:
             return AudioFeatures(
@@ -758,7 +767,7 @@ class AudioIntoxicationExtractor:
         mean_period = float(np.mean(periods))
         mean_amp = float(np.mean(amps))
 
-        # 1. Clinical Vocal Jitter (%):
+        # 1. Overlapping-Frame Vocal Jitter Proxy (%) (acoustic perturbation proxy, not clinically validated glottal-cycle measurement):
         # Only compare contiguous/near-contiguous voiced frames (gap <= 2 hops) and reject octave jumps (>18%)
         # Use 3-point local RAP (Relative Average Perturbation) when possible so expressive syllable prosody
         # is not misclassified as pathological jitter!
@@ -780,7 +789,7 @@ class AudioIntoxicationExtractor:
             raw_jitter = 0.35
         jitter_pct = float(np.clip(raw_jitter, 0.05, 10.0))
 
-        # 2. Clinical Vocal Shimmer (%):
+        # 2. Overlapping-Frame Vocal Shimmer Proxy (%) (acoustic perturbation proxy, not clinically validated glottal-cycle measurement):
         # Detrend slow phrase-level volume fade-out using local 3-point APQ3 perturbation on contiguous frames
         amp_diffs = []
         for k in range(1, len(amps)):
@@ -806,7 +815,7 @@ class AudioIntoxicationExtractor:
             raw_hnr += 3.0
         hnr_db = float(np.clip(raw_hnr, 0.0, 35.0))
 
-        # 4. Formant F2 Transition Velocity (Hz/ms):
+        # 4. 850-2500 Hz Power-Weighted Spectral-Centroid Transition Proxy (Hz/ms; not LPC formant tracking):
         hop_ms = (hop_len / self.sample_rate) * 1000.0  # 16.0 ms
         if len(f2_centroids) >= 5:
             smooth_f2 = scipy.signal.medfilt(f2_centroids, 3)

@@ -162,3 +162,52 @@ def test_lockout_latching_and_unlatch():
     # Unlatching with park gear confirmed succeeds
     assert bf.unlatch(park_gear_confirmed=True) is True
     assert bf._lockout_armed is False
+
+
+def test_min_update_interval_throttles_correlated_frames():
+    """Verify min_update_interval_sec=0.5 returns cached decisions for sub-0.5s calls and updates cleanly once dt >= 0.5s."""
+    bf = BayesianEvidenceAccumulator(min_update_interval_sec=0.5)
+    elevated = ImpairmentAssessment(
+        risk_score=85.0,
+        involuntary_risk_score=85.0,
+        marker_scores={"gen": 85.0},
+        classification="HIGH_RISK_INTOXICATED",
+    )
+
+    d0 = bf.update(elevated, timestamp=1.0)
+    assert d0.posterior_probability > bf.prior_prob
+    assert bf._last_evidence_timestamp == pytest.approx(1.0)
+    assert bf._last_decision is d0
+
+    # Sub-0.5s correlated frames must return the cached decision without accumulating evidence
+    for t in (1.1, 1.25, 1.49):
+        cached = bf.update(elevated, timestamp=t)
+        assert cached is d0
+        assert cached.log_odds == pytest.approx(d0.log_odds)
+        assert cached.posterior_probability == pytest.approx(d0.posterior_probability)
+        assert bf._last_evidence_timestamp == pytest.approx(1.0)
+
+    # Once dt >= 0.5s, evidence accumulates cleanly using elapsed dt since _last_evidence_timestamp
+    d1 = bf.update(elevated, timestamp=1.5)
+    assert d1 is not d0
+    assert d1.log_odds > d0.log_odds
+    assert d1.posterior_probability > d0.posterior_probability
+    assert bf._last_evidence_timestamp == pytest.approx(1.5)
+    assert bf._last_decision is d1
+
+    # Another sub-0.5s call returns d1, and dt >= 0.5s advances again
+    assert bf.update(elevated, timestamp=1.7) is d1
+    d2 = bf.update(elevated, timestamp=2.0)
+    assert d2 is not d1
+    assert d2.log_odds > d1.log_odds
+    assert bf._last_evidence_timestamp == pytest.approx(2.0)
+
+    # Reset clears cached decision and evidence timestamp
+    bf.reset()
+    assert bf._last_evidence_timestamp is None
+    assert bf._last_decision is None
+    d_reset = bf.update(elevated, timestamp=2.1)
+    assert d_reset is not d2
+    assert d_reset.log_odds < d2.log_odds
+    assert bf._last_evidence_timestamp == pytest.approx(2.1)
+

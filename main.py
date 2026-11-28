@@ -14,6 +14,7 @@ Usage:
     python main.py --source 0 --headless    # camera, no display
 """
 import argparse
+import collections
 import csv
 import logging
 import os
@@ -31,7 +32,7 @@ if sys.version_info < (3, 9):
 
 from dataclasses import asdict, fields
 from pathlib import Path
-from typing import Any, Optional, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -140,6 +141,12 @@ def parse_args() -> argparse.Namespace:
         default=1.5,
         help="Seconds of sustained warning before ESP32 warning beep activates (default: 1.5)",
     )
+    parser.add_argument(
+        "--evidence-interval",
+        type=float,
+        default=0.5,
+        help="Minimum interval in seconds between Bayesian evidence updates (default: 0.5)",
+    )
     return parser.parse_args()
 
 
@@ -209,6 +216,90 @@ class CSVLogger:
         if not self._file.closed:
             self._file.flush()
             self._file.close()
+
+
+class StageLatencyProfiler:
+    """Lightweight rolling-window per-stage latency profiler (in milliseconds)."""
+
+    STAGES = ("capture", "mediapipe", "features", "audio", "ml_classify", "end_to_end")
+
+    def __init__(self, maxlen: int = 300):
+        """Initialize rolling latency deques (default 300 frames) and drop counter."""
+        self.maxlen = int(maxlen)
+        self.samples: Dict[str, collections.deque] = {
+            stage: collections.deque(maxlen=self.maxlen) for stage in self.STAGES
+        }
+        self.dropped_frames: int = 0
+
+    def record(self, stage: str, elapsed_sec: float) -> None:
+        """Record a stage duration in seconds (stored internally as milliseconds)."""
+        if stage not in self.samples:
+            self.samples[stage] = collections.deque(maxlen=self.maxlen)
+        self.samples[stage].append(max(0.0, float(elapsed_sec)) * 1000.0)
+
+    def summary(self) -> Dict[str, Dict[str, float]]:
+        """Compute p50 (median), p95, and p99 latency in ms per stage via np.percentile."""
+        stats: Dict[str, Dict[str, float]] = {}
+        for stage, buf in self.samples.items():
+            if not buf:
+                stats[stage] = {"p50": 0.0, "p95": 0.0, "p99": 0.0, "count": 0}
+            else:
+                arr = np.asarray(buf, dtype=np.float64)
+                p50, p95, p99 = np.percentile(arr, [50, 95, 99])
+                stats[stage] = {
+                    "p50": float(p50),
+                    "p95": float(p95),
+                    "p99": float(p99),
+                    "count": int(len(arr)),
+                }
+        return stats
+
+    def format_table(self) -> str:
+        """Render a human-readable per-stage p50/p95/p99 latency table (ms)."""
+        stats = self.summary()
+        lines = [
+            f"[DMS] Per-Stage Latency Summary (ms, window <= {self.maxlen}, dropped={self.dropped_frames}):",
+            "  Stage         |     p50 |     p95 |     p99 | Samples",
+            "  --------------+---------+---------+---------+--------",
+        ]
+        for stage, vals in stats.items():
+            lines.append(
+                f"  {stage:<13} | {vals['p50']:7.2f} | {vals['p95']:7.2f} | "
+                f"{vals['p99']:7.2f} | {int(vals['count']):7d}"
+            )
+        return "\n".join(lines)
+
+
+def _get_capture_frame_id(capture_obj: Any) -> Optional[int]:
+    """Return the monotonic capture frame ID for live dropped-frame detection."""
+    for attr in ("frame_id", "last_frame_id", "_consumed_frame_seq", "_raw_frame_seq"):
+        val = getattr(capture_obj, attr, None)
+        if isinstance(val, int) and not isinstance(val, bool):
+            return val
+    return None
+
+
+def _log_periodic_telemetry(
+    profiler: StageLatencyProfiler,
+    telemetry_frames: int,
+    telemetry_proc_s: float,
+    cam_fps: Optional[float],
+    visualizer: Any,
+) -> None:
+    """Print periodic capture FPS, processing FPS, dropped frames, and E2E p50/p95."""
+    if telemetry_frames > 0 and telemetry_proc_s > 0.0:
+        cpu_ms = (telemetry_proc_s / telemetry_frames) * 1000.0
+        processing_fps = 1000.0 / max(cpu_ms, 1e-3)
+    else:
+        processing_fps = getattr(visualizer, "fps", getattr(visualizer, "_fps", 0.0))
+    e2e = profiler.summary().get("end_to_end", {"p50": 0.0, "p95": 0.0})
+    cam_label = f"Capture: {cam_fps:.1f} FPS | " if cam_fps is not None else ""
+    print(
+        f"[DMS Telemetry] {cam_label}"
+        f"Processing: {processing_fps:.1f} FPS | "
+        f"Dropped: {profiler.dropped_frames} | "
+        f"E2E p50={e2e['p50']:.1f}ms p95={e2e['p95']:.1f}ms"
+    )
 
 
 def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
@@ -345,7 +436,26 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
             max_occlusion_hold_frames=config.max_occlusion_hold_frames,
             enable_ml_model=True,
         )
-    bayesian_filter = BayesianEvidenceAccumulator(lockout_sustained_sec=15.0)
+    bayesian_filter = BayesianEvidenceAccumulator(
+        lockout_sustained_sec=15.0,
+        min_update_interval_sec=args.evidence_interval,
+    )
+
+    profiler = StageLatencyProfiler(maxlen=300)
+    last_audio_s = 0.0
+    active_audio_ext = audio_extractor if audio_extractor is not None else getattr(extractor, "audio_extractor", None)
+    if active_audio_ext is not None and hasattr(active_audio_ext, "update"):
+        _orig_audio_update = active_audio_ext.update
+
+        def _timed_audio_update(*call_args, **call_kwargs):
+            nonlocal last_audio_s
+            t_audio_0 = time.perf_counter()
+            try:
+                return _orig_audio_update(*call_args, **call_kwargs)
+            finally:
+                last_audio_s += max(0.0, time.perf_counter() - t_audio_0)
+
+        active_audio_ext.update = _timed_audio_update
 
     # Filter bank (lazy-initialized on first valid frame)
     filter_bank: Optional[OneEuroFilterBank] = None
@@ -389,7 +499,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
         print(f"[DMS] CSV logging active -> {csv_path}")
 
     print(f"[DMS] Pipeline ready — {capture.frame_width}x{capture.frame_height} "
-          f"@ {capture.fps:.1f} fps (est.)")
+          f"@ nominal {capture.fps:.1f} fps")
     print(f"[DMS] Input type: {'Grayscale (NIR)' if capture.is_grayscale else 'BGR (RGB camera)'}")
     if not args.headless:
         print("[DMS] Controls: 'q' quit | 'p' pause | 'd' HUD view | 'v' overlay | 'r' ROI box | 's' video stabilizer | 'u' unlatch/reset")
@@ -398,6 +508,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
     # ── Main loop ──
     paused = False
     frame_id = 0
+    prev_capture_frame_id: Optional[int] = None
     t0 = time.perf_counter()
     camera_t0: Optional[float] = None
     last_telemetry_time = t0
@@ -462,6 +573,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                         break
                     elif action == "pause_toggle":
                         paused = False
+                        prev_capture_frame_id = None
                     elif getattr(visualizer, "_mouse_clicked", False):
                         visualizer._mouse_clicked = False
                         if last_raw_frame is not None:
@@ -484,7 +596,9 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                     time.sleep(0.05)
                 continue
 
+            t_cap_start = time.perf_counter()
             frame = capture.read()
+            t_cap_end = time.perf_counter()
             if frame is None:
                 break
 
@@ -495,9 +609,18 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                         break
                     elif action == "pause_toggle":
                         paused = True
+                        prev_capture_frame_id = None
                 else:
                     time.sleep(0.001)
                 continue
+
+            profiler.record("capture", t_cap_end - t_cap_start)
+            if capture.is_camera:
+                cap_fid = _get_capture_frame_id(capture)
+                if cap_fid is not None:
+                    if prev_capture_frame_id is not None and cap_fid > prev_capture_frame_id + 1:
+                        profiler.dropped_frames += cap_fid - prev_capture_frame_id - 1
+                    prev_capture_frame_id = cap_fid
 
             frame_id += 1
             frame_proc_t0 = time.perf_counter()
@@ -524,11 +647,13 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                 face_center=face_center,
                 face_scale=face_scale,
             )
+            t_mp_start = time.perf_counter()
             landmarks = detector.detect(
                 processed,
                 shift_hint=(dx_cam, dy_cam),
                 timestamp_s=timestamp,
             )
+            profiler.record("mediapipe", time.perf_counter() - t_mp_start)
 
             if landmarks is None:
                 missing_face_frames += 1
@@ -537,6 +662,8 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                     imu_gate.reset()
                     stabilizer.reset()
                     filter_bank = None
+                last_audio_s = 0.0
+                t_feat_start = time.perf_counter()
                 features = extractor.compute(
                     landmarks=None,
                     timestamp=timestamp,
@@ -548,7 +675,14 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                     vibration_score=stabilizer.vibration_score,
                     audio_extractor=audio_extractor,
                 )
+                feat_elapsed = max(0.0, time.perf_counter() - t_feat_start)
+                profiler.record("audio", last_audio_s)
+                profiler.record("features", max(0.0, feat_elapsed - last_audio_s))
+
+                t_ml_start = time.perf_counter()
                 assessment = classifier.evaluate_temporal_stream(features)
+                profiler.record("ml_classify", time.perf_counter() - t_ml_start)
+
                 bayesian_state = bayesian_filter.update(assessment, timestamp, features=features)
                 last_lockout_confirmed = bool(bayesian_state.lockout_confirmed)
                 if csv_logger is not None:
@@ -563,6 +697,24 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                 last_bayesian_state = bayesian_state
                 last_roi_bounds = face_bbox
                 last_shift_vector = (dx_cam, dy_cam)
+
+                now_t = time.perf_counter()
+                frame_elapsed_s = max(0.0, now_t - frame_proc_t0)
+                profiler.record("end_to_end", frame_elapsed_s)
+                telemetry_frames += 1
+                telemetry_proc_s += frame_elapsed_s
+                cam_fps = getattr(capture, "actual_capture_fps", capture.fps) if capture.is_camera else None
+                if now_t - last_telemetry_time >= 3.0:
+                    _log_periodic_telemetry(
+                        profiler=profiler,
+                        telemetry_frames=telemetry_frames,
+                        telemetry_proc_s=telemetry_proc_s,
+                        cam_fps=cam_fps,
+                        visualizer=visualizer,
+                    )
+                    last_telemetry_time = now_t
+                    telemetry_frames = 0
+                    telemetry_proc_s = 0.0
 
                 if not args.headless or args.output_video:
                     try:
@@ -601,6 +753,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                                 break
                             elif action == "pause_toggle":
                                 paused = True
+                                prev_capture_frame_id = None
                     except cv2.error as exc:
                         print(f"[DMS] OpenCV GUI error: {exc}. Switching to headless mode.")
                         args.headless = True
@@ -658,6 +811,8 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
             eff_vibration = max(stabilizer.vibration_score, 1.0 if imu_gate.continuous_vibration_active else 0.0)
 
             # ── Stage 8: Feature Extraction (Pass raw frame + un-rotated image_landmarks) ──
+            last_audio_s = 0.0
+            t_feat_start = time.perf_counter()
             features = extractor.compute(
                 landmarks=norm_landmarks,
                 timestamp=timestamp,
@@ -673,6 +828,9 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                 vibration_score=eff_vibration,
                 audio_extractor=audio_extractor,
             )
+            feat_elapsed = max(0.0, time.perf_counter() - t_feat_start)
+            profiler.record("audio", last_audio_s)
+            profiler.record("features", max(0.0, feat_elapsed - last_audio_s))
 
             # ── Online Personal Baseline Auto-Calibration ──
             if features.face_valid and not features.imu_gated:
@@ -680,7 +838,10 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                 if calibrator.is_calibrated:
                     calibrator.apply_to(extractor, classifier, pose_gate=pose_gate)
 
+            t_ml_start = time.perf_counter()
             assessment = classifier.evaluate_temporal_stream(features)
+            profiler.record("ml_classify", time.perf_counter() - t_ml_start)
+
             bayesian_state = bayesian_filter.update(assessment, timestamp, features=features)
 
             last_lockout_confirmed = bool(bayesian_state.lockout_confirmed)
@@ -714,18 +875,19 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
 
             # ── Periodic Telemetry Log (every 3.0 seconds) ──
             now_t = time.perf_counter()
+            frame_elapsed_s = max(0.0, now_t - frame_proc_t0)
+            profiler.record("end_to_end", frame_elapsed_s)
             telemetry_frames += 1
-            telemetry_proc_s += max(0.0, now_t - frame_proc_t0)
+            telemetry_proc_s += frame_elapsed_s
             cam_fps = getattr(capture, "actual_capture_fps", capture.fps) if capture.is_camera else None
             if now_t - last_telemetry_time >= 3.0:
-                if telemetry_frames > 0 and telemetry_proc_s > 0.0:
-                    cpu_ms = (telemetry_proc_s / telemetry_frames) * 1000.0
-                    cpu_fps = 1000.0 / max(cpu_ms, 1e-3)
-                else:
-                    cpu_fps = getattr(visualizer, "fps", getattr(visualizer, "_fps", 0.0))
-                    cpu_ms = (1000.0 / max(cpu_fps, 1.0)) if cpu_fps > 0 else 0.0
-                cam_label = f"Camera: {cam_fps:.1f} FPS | " if cam_fps is not None else ""
-                print(f"[DMS Telemetry] {cam_label}CPU Pipeline: {cpu_fps:.1f} FPS ({cpu_ms:.1f} ms/frame)")
+                _log_periodic_telemetry(
+                    profiler=profiler,
+                    telemetry_frames=telemetry_frames,
+                    telemetry_proc_s=telemetry_proc_s,
+                    cam_fps=cam_fps,
+                    visualizer=visualizer,
+                )
                 last_telemetry_time = now_t
                 telemetry_frames = 0
                 telemetry_proc_s = 0.0
@@ -768,6 +930,7 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                             break
                         elif action == "pause_toggle":
                             paused = True
+                            prev_capture_frame_id = None
                 except cv2.error as exc:
                     print(f"[DMS] OpenCV GUI error: {exc}. Switching to headless mode.")
                     args.headless = True
@@ -786,7 +949,8 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
                     cv2.waitKey(1)
             except cv2.error:
                 pass
-        print(f"[DMS] Processed {frame_id} frames")
+        print(f"[DMS] Processed {frame_id} frames (dropped: {profiler.dropped_frames})")
+        print(profiler.format_table())
         # 2. Flush & close output files before hardware/C++ teardown
         if video_writer is not None:
             try:

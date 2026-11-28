@@ -1,311 +1,311 @@
 {
   "schema_version": "2.0",
   "n_samples": 22822,
-  "n_dev_samples": 15847,
+  "n_dev_samples": 18259,
   "n_features": 204,
   "n_subjects": 120,
   "n_dev_subjects": 96,
   "model_type": "CalibratedClassifierCV(HistGradientBoostingClassifier)",
-  "scale_pos_weight": 0.7745800671892498,
+  "scale_pos_weight": 0.616555998229305,
   "cv_metrics": {
-    "roc_auc": 0.7100108533740572,
-    "pr_auc": 0.71748464229112,
-    "sensitivity": 0.73505039193729,
-    "specificity": 0.5853693797889258,
-    "f1_score": 0.7149547979522928,
-    "accuracy": 0.6697166656149429,
-    "balanced_accuracy": 0.6602098858631079,
-    "n_samples": 15847,
+    "roc_auc": 0.7967526473339522,
+    "pr_auc": 0.796480037284382,
+    "sensitivity": 0.781850376272687,
+    "specificity": 0.7125215393452039,
+    "f1_score": 0.798174258857556,
+    "accuracy": 0.7554082918013034,
+    "balanced_accuracy": 0.7471859578089455,
+    "n_samples": 18259,
     "n_subjects": 96,
     "n_splits": 5,
     "optimal_threshold": {
-      "threshold": 0.5,
-      "f1_score": 0.715,
-      "balanced_accuracy": 0.6602,
-      "sensitivity": 0.7351,
-      "specificity": 0.5854
+      "threshold": 0.48,
+      "f1_score": 0.8126,
+      "balanced_accuracy": 0.7496,
+      "sensitivity": 0.8194,
+      "specificity": 0.6798
     }
   },
   "oof_metrics": {
-    "roc_auc": 0.7100108533740572,
-    "pr_auc": 0.71748464229112,
-    "sensitivity": 0.73505039193729,
-    "specificity": 0.5853693797889258,
-    "f1_score": 0.7149547979522928,
-    "accuracy": 0.6697166656149429,
-    "balanced_accuracy": 0.6602098858631079,
-    "n_samples": 15847,
+    "roc_auc": 0.7967526473339522,
+    "pr_auc": 0.796480037284382,
+    "sensitivity": 0.781850376272687,
+    "specificity": 0.7125215393452039,
+    "f1_score": 0.798174258857556,
+    "accuracy": 0.7554082918013034,
+    "balanced_accuracy": 0.7471859578089455,
+    "n_samples": 18259,
     "n_subjects": 96,
     "n_splits": 5,
     "optimal_threshold": {
-      "threshold": 0.5,
-      "f1_score": 0.715,
-      "balanced_accuracy": 0.6602,
-      "sensitivity": 0.7351,
-      "specificity": 0.5854
+      "threshold": 0.48,
+      "f1_score": 0.8126,
+      "balanced_accuracy": 0.7496,
+      "sensitivity": 0.8194,
+      "specificity": 0.6798
     }
   },
   "holdout_test_metrics": {
-    "roc_auc": 0.9164706422940634,
-    "pr_auc": 0.9658513780261844,
-    "sensitivity": 0.8989976869699307,
-    "specificity": 0.74482372691662,
-    "f1_score": 0.9049282110981762,
-    "accuracy": 0.8594982078853046,
-    "balanced_accuracy": 0.8219107069432754,
-    "n_samples": 6975,
+    "roc_auc": 0.8723398927528797,
+    "pr_auc": 0.9066149718545968,
+    "sensitivity": 0.8919589089620971,
+    "specificity": 0.656896551724138,
+    "f1_score": 0.8480970023576961,
+    "accuracy": 0.8023230330922638,
+    "balanced_accuracy": 0.7744277303431175,
+    "n_samples": 4563,
     "n_subjects": 24,
     "holdout_subjects": [
-      "drunk_person0001",
+      "drunk_person0002",
       "drunk_person0005",
-      "drunk_person0011",
+      "drunk_person0008",
       "drunk_person0012",
-      "drunk_person0019",
-      "drunk_person0027",
+      "drunk_person0020",
+      "drunk_person0021",
       "drunk_person0032",
       "drunk_person0037",
-      "drunk_person0041",
-      "drunk_person0045",
-      "drunk_person0046",
-      "drunk_person0048",
-      "sober_person0008",
-      "sober_person0016",
-      "sober_person0018",
-      "sober_person0019",
+      "drunk_person0039",
+      "drunk_person0042",
+      "sober_person0004",
+      "sober_person0007",
+      "sober_person0010",
+      "sober_person0011",
       "sober_person0024",
-      "sober_person0027",
-      "sober_person0042",
-      "sober_person0043",
-      "sober_person0045",
+      "sober_person0031",
+      "sober_person0037",
+      "sober_person0039",
+      "sober_person0040",
+      "sober_person0048",
+      "sober_person0054",
       "sober_person0059",
-      "sober_person0062",
-      "sober_person0064"
+      "sober_person0064",
+      "sober_person0071"
     ],
-    "threshold": 0.5
+    "threshold": 0.48
   },
   "fold_metrics": [
     {
       "fold": 1,
       "val_subjects": [
-        "drunk_person0006",
-        "drunk_person0016",
-        "drunk_person0020",
-        "drunk_person0025",
+        "drunk_person0007",
+        "drunk_person0019",
+        "drunk_person0026",
+        "drunk_person0028",
         "drunk_person0029",
-        "drunk_person0033",
         "drunk_person0036",
-        "sober_person0002",
-        "sober_person0007",
-        "sober_person0011",
-        "sober_person0021",
-        "sober_person0022",
-        "sober_person0036",
-        "sober_person0046",
-        "sober_person0048",
-        "sober_person0054",
-        "sober_person0060",
-        "sober_person0063",
-        "sober_person0068",
-        "sober_person0072"
+        "drunk_person0046",
+        "sober_person0003",
+        "sober_person0017",
+        "sober_person0023",
+        "sober_person0041",
+        "sober_person0042",
+        "sober_person0043",
+        "sober_person0050",
+        "sober_person0056",
+        "sober_person0058",
+        "sober_person0062",
+        "sober_person0069"
       ],
-      "roc_auc": 0.6942491789136694,
-      "pr_auc": 0.7738537737844683,
-      "sensitivity": 0.8780078343592613,
-      "specificity": 0.339117859725235
+      "roc_auc": 0.631146550452087,
+      "pr_auc": 0.6248930641878034,
+      "sensitivity": 0.7547587428065515,
+      "specificity": 0.5912356321839081
     },
     {
       "fold": 2,
       "val_subjects": [
-        "drunk_person0002",
         "drunk_person0003",
-        "drunk_person0009",
-        "drunk_person0015",
         "drunk_person0017",
-        "drunk_person0039",
-        "drunk_person0042",
-        "sober_person0009",
-        "sober_person0014",
-        "sober_person0020",
-        "sober_person0023",
+        "drunk_person0030",
+        "drunk_person0034",
+        "drunk_person0043",
+        "drunk_person0045",
+        "drunk_person0047",
+        "sober_person0006",
+        "sober_person0012",
+        "sober_person0015",
+        "sober_person0019",
+        "sober_person0022",
         "sober_person0029",
-        "sober_person0031",
+        "sober_person0030",
         "sober_person0038",
-        "sober_person0040",
-        "sober_person0057",
-        "sober_person0058",
-        "sober_person0065"
+        "sober_person0045",
+        "sober_person0052",
+        "sober_person0063",
+        "sober_person0067"
       ],
-      "roc_auc": 0.8621610088078553,
-      "pr_auc": 0.8862250027124513,
-      "sensitivity": 0.7014005602240896,
-      "specificity": 0.8490974729241877
+      "roc_auc": 0.9141592982295388,
+      "pr_auc": 0.9481854621620657,
+      "sensitivity": 0.7577502214348981,
+      "specificity": 0.8987068965517241
     },
     {
       "fold": 3,
       "val_subjects": [
-        "drunk_person0008",
-        "drunk_person0013",
-        "drunk_person0022",
-        "drunk_person0026",
-        "drunk_person0028",
-        "drunk_person0030",
+        "drunk_person0001",
+        "drunk_person0004",
+        "drunk_person0023",
+        "drunk_person0025",
         "drunk_person0031",
-        "sober_person0001",
-        "sober_person0005",
-        "sober_person0010",
-        "sober_person0015",
+        "drunk_person0035",
+        "drunk_person0041",
+        "drunk_person0044",
+        "sober_person0008",
+        "sober_person0014",
+        "sober_person0020",
         "sober_person0025",
-        "sober_person0035",
-        "sober_person0041",
-        "sober_person0047",
-        "sober_person0050",
-        "sober_person0053",
-        "sober_person0061",
-        "sober_person0067"
+        "sober_person0026",
+        "sober_person0044",
+        "sober_person0049",
+        "sober_person0051",
+        "sober_person0066",
+        "sober_person0068",
+        "sober_person0070",
+        "sober_person0074"
       ],
-      "roc_auc": 0.6895276200205117,
-      "pr_auc": 0.6979562533085729,
-      "sensitivity": 0.7327731092436974,
-      "specificity": 0.5940665701881331
+      "roc_auc": 0.8819526945038236,
+      "pr_auc": 0.9280156931894958,
+      "sensitivity": 0.8200707338638373,
+      "specificity": 0.7498202731847592
     },
     {
       "fold": 4,
       "val_subjects": [
-        "drunk_person0004",
-        "drunk_person0007",
         "drunk_person0010",
-        "drunk_person0018",
+        "drunk_person0013",
+        "drunk_person0014",
+        "drunk_person0016",
+        "drunk_person0022",
         "drunk_person0024",
-        "drunk_person0035",
-        "drunk_person0047",
-        "sober_person0006",
-        "sober_person0017",
-        "sober_person0026",
-        "sober_person0033",
-        "sober_person0037",
-        "sober_person0039",
-        "sober_person0044",
-        "sober_person0049",
-        "sober_person0051",
-        "sober_person0056",
-        "sober_person0071"
+        "drunk_person0027",
+        "drunk_person0038",
+        "sober_person0001",
+        "sober_person0002",
+        "sober_person0018",
+        "sober_person0021",
+        "sober_person0027",
+        "sober_person0034",
+        "sober_person0035",
+        "sober_person0036",
+        "sober_person0046",
+        "sober_person0061",
+        "sober_person0073"
       ],
-      "roc_auc": 0.7195002445818055,
-      "pr_auc": 0.742625876724998,
-      "sensitivity": 0.8661814109742442,
-      "specificity": 0.4353790613718412
+      "roc_auc": 0.7465773706814979,
+      "pr_auc": 0.8218655245762235,
+      "sensitivity": 0.8037217545414267,
+      "specificity": 0.5247666905958364
     },
     {
       "fold": 5,
       "val_subjects": [
-        "drunk_person0014",
-        "drunk_person0021",
-        "drunk_person0023",
-        "drunk_person0034",
-        "drunk_person0038",
+        "drunk_person0006",
+        "drunk_person0009",
+        "drunk_person0011",
+        "drunk_person0015",
+        "drunk_person0018",
+        "drunk_person0033",
         "drunk_person0040",
-        "drunk_person0043",
-        "drunk_person0044",
-        "sober_person0003",
-        "sober_person0004",
-        "sober_person0012",
+        "drunk_person0048",
+        "sober_person0005",
+        "sober_person0009",
+        "sober_person0016",
         "sober_person0028",
-        "sober_person0030",
         "sober_person0032",
-        "sober_person0034",
-        "sober_person0052",
-        "sober_person0066",
-        "sober_person0069",
-        "sober_person0070",
-        "sober_person0073",
-        "sober_person0074"
+        "sober_person0033",
+        "sober_person0047",
+        "sober_person0053",
+        "sober_person0057",
+        "sober_person0060",
+        "sober_person0065",
+        "sober_person0072"
       ],
-      "roc_auc": 0.695213946681978,
-      "pr_auc": 0.7539246587441107,
-      "sensitivity": 0.4969222160044768,
-      "specificity": 0.7091172214182344
+      "roc_auc": 0.8719293472401385,
+      "pr_auc": 0.906034349390846,
+      "sensitivity": 0.7729083665338645,
+      "specificity": 0.7979942693409742
     }
   ],
   "top_features": [
     {
       "feature": "rppg_pulse_bpm_p10",
-      "importance": 0.0373
-    },
-    {
-      "feature": "flushing_delta_max",
-      "importance": 0.035633333333333295
+      "importance": 0.0422666666666666
     },
     {
       "feature": "eyeball_tremor_hz_window",
-      "importance": 0.0343
+      "importance": 0.03583333333333324
     },
     {
       "feature": "ear_right_min",
-      "importance": 0.022400000000000014
-    },
-    {
-      "feature": "raw_iris_dx_median",
-      "importance": 0.010866666666666655
-    },
-    {
-      "feature": "gaze_yaw_dispersion_p10",
-      "importance": 0.010733333333333372
-    },
-    {
-      "feature": "flushing_delta_min",
-      "importance": 0.008966666666666678
+      "importance": 0.021099999999999935
     },
     {
       "feature": "rppg_pulse_bpm_min",
-      "importance": 0.006266666666666643
+      "importance": 0.008299999999999938
     },
     {
-      "feature": "perclos_min",
-      "importance": 0.005699999999999927
+      "feature": "flushing_delta_max",
+      "importance": 0.00826666666666657
     },
     {
-      "feature": "gaze_yaw_dispersion_min",
-      "importance": 0.004300000000000008
+      "feature": "gaze_yaw_dispersion_p10",
+      "importance": 0.004533333333333241
     },
     {
-      "feature": "saccade_latency_ms_std",
-      "importance": 0.0040999999999999925
+      "feature": "ear_right_mean",
+      "importance": 0.003233333333333236
     },
     {
-      "feature": "facial_flushing_ratio_std",
-      "importance": 0.003966666666666637
+      "feature": "ear_left_mean",
+      "importance": 0.002466666666666617
     },
     {
-      "feature": "stare_fixation_duration_s_p10",
-      "importance": 0.002899999999999977
+      "feature": "raw_iris_dx_median",
+      "importance": 0.00246666666666658
     },
     {
-      "feature": "flushing_delta_mean",
-      "importance": 0.002466666666666654
-    },
-    {
-      "feature": "ear_right_median",
-      "importance": 0.001499999999999983
-    },
-    {
-      "feature": "rppg_pulse_bpm_median",
-      "importance": 0.0012666666666666753
-    },
-    {
-      "feature": "head_yaw_std",
-      "importance": 0.0011666666666666492
+      "feature": "gaze_yaw_dispersion_max",
+      "importance": 0.002366666666666554
     },
     {
       "feature": "ear_right_max",
-      "importance": 0.0010333333333332935
+      "importance": 0.0017333333333331795
+    },
+    {
+      "feature": "ear_left_median",
+      "importance": 0.0015333333333332384
+    },
+    {
+      "feature": "ear_right_median",
+      "importance": 0.0014333333333331755
+    },
+    {
+      "feature": "ear_avg_max",
+      "importance": 0.0013333333333332604
+    },
+    {
+      "feature": "rppg_hrv_rmssd_ms_std",
+      "importance": 0.001266666666666601
+    },
+    {
+      "feature": "vor_gain_max",
+      "importance": 0.0011333333333332825
+    },
+    {
+      "feature": "ear_left_p90",
+      "importance": 0.0010666666666665863
+    },
+    {
+      "feature": "head_pitch_std",
+      "importance": 0.0010666666666665492
     },
     {
       "feature": "stare_fixation_duration_s_std",
-      "importance": 0.0009666666666666712
+      "importance": 0.0009333333333332675
     },
     {
-      "feature": "ear_avg_p90",
-      "importance": 0.0009666666666666343
+      "feature": "gaze_yaw_dispersion_p90",
+      "importance": 0.0007666666666665822
     }
   ],
   "benchmark_mode": "REAL_DATA_INGEST",

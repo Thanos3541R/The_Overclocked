@@ -677,75 +677,86 @@ def augment_minority_windows_in_fold(
 def downsample_majority_by_subject(
     X_train: np.ndarray,
     y_train: np.ndarray,
-    train_subjects: np.ndarray,
+    train_subjects: Optional[np.ndarray] = None,
     target_ratio: float = 1.25,
     random_state: int = 42,
     return_subjects: bool = False,
-) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, np.ndarray]]:
-    """Downsample majority negative class using stratified sampling across majority subjects.
+) -> Union[Tuple[np.ndarray, np.ndarray], Tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]]:
+    """Symmetrically downsample whichever class is the majority using subject-stratified sampling.
 
-    Prevents CalibratedClassifierCV posterior probability collapse on highly imbalanced
-    datasets (e.g. 5:1 Sober:Drunk) by matching majority count to target_ratio * n_pos_train
-    (default 1.25x), centering calibrated probabilities at 0.50 and restoring balanced sensitivity.
+    Handles both negative-majority (Sober > Drunk) and positive-majority (Drunk > Sober)
+    splits, keeping minority windows intact and capping majority windows at target_ratio * n_min.
     """
     n_pos = int(np.sum(y_train == 1))
     n_neg = int(np.sum(y_train == 0))
-    if n_neg <= int(1.5 * n_pos) or n_pos == 0:
+    maj_label = 0 if n_neg >= n_pos else 1
+    min_label = 1 - maj_label
+    n_maj = n_neg if maj_label == 0 else n_pos
+    n_min = n_pos if min_label == 1 else n_neg
+
+    target_maj = int(round(n_min * target_ratio))
+    if n_min == 0 or n_maj <= target_maj:
         if return_subjects:
             return X_train, y_train, train_subjects
         return X_train, y_train
 
-    target_neg = int(target_ratio * n_pos)
-    neg_indices = np.where(y_train == 0)[0]
-    pos_indices = np.where(y_train == 1)[0]
-
-    neg_subs = train_subjects[neg_indices]
-    uniq_subs, counts = np.unique(neg_subs, return_counts=True)
+    maj_indices = np.where(y_train == maj_label)[0]
+    min_indices = np.where(y_train == min_label)[0]
     rng = np.random.RandomState(random_state)
 
-    allocations = {}
-    total_allocated = 0
-    for sub, cnt in zip(uniq_subs, counts):
-        alloc = int(np.round(cnt / len(neg_indices) * target_neg))
-        alloc = max(1, min(alloc, cnt))
-        allocations[sub] = alloc
-        total_allocated += alloc
+    if train_subjects is None:
+        selected_maj = rng.choice(maj_indices, size=target_maj, replace=False)
+    else:
+        maj_subs = train_subjects[maj_indices]
+        uniq_subs, counts = np.unique(maj_subs, return_counts=True)
+        min_per_sub = 1 if target_maj >= len(uniq_subs) else 0
 
-    diff = target_neg - total_allocated
-    if diff != 0:
-        sorted_subs = sorted(uniq_subs, key=lambda s: counts[list(uniq_subs).index(s)], reverse=True)
-        idx_sub = 0
-        step = 0
-        while diff > 0 and step < len(sorted_subs) * 2:
-            sub = sorted_subs[idx_sub]
-            cnt = counts[list(uniq_subs).index(sub)]
-            if allocations[sub] < cnt:
-                allocations[sub] += 1
-                diff -= 1
-            idx_sub = (idx_sub + 1) % len(sorted_subs)
-            step += 1
-        idx_sub = 0
-        step = 0
-        while diff < 0 and step < len(sorted_subs) * 2:
-            sub = sorted_subs[idx_sub]
-            if allocations[sub] > 1:
-                allocations[sub] -= 1
-                diff += 1
-            idx_sub = (idx_sub + 1) % len(sorted_subs)
-            step += 1
+        allocations = {}
+        total_allocated = 0
+        for sub, cnt in zip(uniq_subs, counts):
+            alloc = int(np.round(cnt / len(maj_indices) * target_maj))
+            alloc = max(min_per_sub, min(alloc, int(cnt)))
+            allocations[sub] = alloc
+            total_allocated += alloc
 
-    selected_neg = []
-    for sub in uniq_subs:
-        sub_neg_idx = neg_indices[neg_subs == sub]
-        k = min(allocations[sub], len(sub_neg_idx))
-        chosen = rng.choice(sub_neg_idx, size=k, replace=False)
-        selected_neg.extend(chosen)
+        diff = target_maj - total_allocated
+        if diff != 0:
+            sorted_subs = sorted(uniq_subs, key=lambda s: counts[list(uniq_subs).index(s)], reverse=True)
+            idx_sub = 0
+            step = 0
+            while diff > 0 and step < len(sorted_subs) * 2:
+                sub = sorted_subs[idx_sub]
+                cnt = int(counts[list(uniq_subs).index(sub)])
+                if allocations[sub] < cnt:
+                    allocations[sub] += 1
+                    diff -= 1
+                idx_sub = (idx_sub + 1) % len(sorted_subs)
+                step += 1
+            idx_sub = 0
+            step = 0
+            while diff < 0 and step < len(sorted_subs) * 2:
+                sub = sorted_subs[idx_sub]
+                if allocations[sub] > min_per_sub:
+                    allocations[sub] -= 1
+                    diff += 1
+                idx_sub = (idx_sub + 1) % len(sorted_subs)
+                step += 1
 
-    selected_indices = np.concatenate([pos_indices, selected_neg])
+        selected_maj_list = []
+        for sub in uniq_subs:
+            sub_maj_idx = maj_indices[maj_subs == sub]
+            k = min(allocations[sub], len(sub_maj_idx))
+            if k > 0:
+                chosen = rng.choice(sub_maj_idx, size=k, replace=False)
+                selected_maj_list.extend(chosen)
+        selected_maj = np.asarray(selected_maj_list, dtype=int)
+
+    selected_indices = np.concatenate([min_indices, selected_maj]).astype(int)
     rng.shuffle(selected_indices)
 
     if return_subjects:
-        return X_train[selected_indices], y_train[selected_indices], train_subjects[selected_indices]
+        sub_out = train_subjects[selected_indices] if train_subjects is not None else None
+        return X_train[selected_indices], y_train[selected_indices], sub_out
     return X_train[selected_indices], y_train[selected_indices]
 
 
@@ -790,18 +801,23 @@ def train_and_evaluate(
     test_idx = np.array([], dtype=int)
 
     if n_unique_subjects >= 5:
-        gss = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=random_state)
-        cand_dev_idx, cand_test_idx = next(gss.split(X, y, groups=subjects))
-        if len(np.unique(y[cand_dev_idx])) >= 2 and len(np.unique(y[cand_test_idx])) >= 2:
-            has_holdout = True
-            dev_idx = cand_dev_idx
-            test_idx = cand_test_idx
-        else:
-            msg = (
-                "Holdout split skipped: GroupShuffleSplit did not preserve both classes in both splits "
-                f"(dev_classes={np.unique(y[cand_dev_idx]).tolist()}, test_classes={np.unique(y[cand_test_idx]).tolist()}). "
-                "Setting holdout_test_metrics=None."
-            )
+        try:
+            holdout_sgkf = StratifiedGroupKFold(n_splits=5, shuffle=True, random_state=random_state)
+            cand_dev_idx, cand_test_idx = next(holdout_sgkf.split(X, y, groups=subjects))
+            if len(np.unique(y[cand_dev_idx])) >= 2 and len(np.unique(y[cand_test_idx])) >= 2:
+                has_holdout = True
+                dev_idx = cand_dev_idx
+                test_idx = cand_test_idx
+            else:
+                msg = (
+                    "Holdout split skipped: StratifiedGroupKFold(n_splits=5) did not preserve both classes in both splits "
+                    f"(dev_classes={np.unique(y[cand_dev_idx]).tolist()}, test_classes={np.unique(y[cand_test_idx]).tolist()}). "
+                    "Setting holdout_test_metrics=None."
+                )
+                logger.warning(msg)
+                print(f"[WARNING] {msg}")
+        except Exception as exc:
+            msg = f"Holdout split skipped ({exc}). Setting holdout_test_metrics=None."
             logger.warning(msg)
             print(f"[WARNING] {msg}")
     else:
@@ -861,10 +877,10 @@ def train_and_evaluate(
         n_pos_train = int(np.sum(y_train == 1))
         n_neg_train = int(np.sum(y_train == 0))
 
-        # Check if majority downsampling is needed (when n_neg_train > 1.5 * n_pos_train)
-        if n_neg_train > 1.5 * n_pos_train and n_pos_train > 0:
+        # Check if symmetric majority downsampling is needed
+        if n_pos_train > 0 and n_neg_train > 0 and max(n_pos_train, n_neg_train) > 1.25 * min(n_pos_train, n_neg_train):
             X_train_fold, y_train_fold, train_fold_subjects = downsample_majority_by_subject(
-                X_train, y_train, train_subjects=subjects_dev[train_idx], target_ratio=1.25, random_state=random_state + fold, return_subjects=True
+                X_train, y_train, train_subjects=subjects_dev[train_idx], target_ratio=1.10, random_state=random_state + fold, return_subjects=True
             )
             fold_scale = 1.0
             fold_class_weight = "balanced"
@@ -1071,9 +1087,9 @@ def train_and_evaluate(
             })
 
     # Fit final calibrated model strictly on the 80% development subjects
-    if n_neg > 1.5 * n_pos and n_pos > 0:
+    if n_pos > 0 and n_neg > 0 and max(n_pos, n_neg) > 1.25 * min(n_pos, n_neg):
         X_final_aug, y_final_aug, final_subjects = downsample_majority_by_subject(
-            X_dev, y_dev, train_subjects=subjects_dev, target_ratio=1.25, random_state=random_state, return_subjects=True
+            X_dev, y_dev, train_subjects=subjects_dev, target_ratio=1.10, random_state=random_state, return_subjects=True
         )
         final_scale = 1.0
         final_class_weight = "balanced"

@@ -2,7 +2,7 @@
 
 [![Python 3.10–3.11](https://img.shields.io/badge/python-3.10%20%7C%203.11-blue.svg)](https://www.python.org/)
 [![Tests Passing](https://img.shields.io/badge/tests-339%20passed%20(100%25)-brightgreen.svg)](#15-verification--automated-test-suite-339-tests)
-[![ML ROC-AUC](https://img.shields.io/badge/ROC--AUC-0.922%20(337%20Subjects)-00b4d8.svg)](#8-hybrid-ml-classifier--sprt-inspired-heuristic-evidence-accumulator)
+[![ML ROC-AUC](https://img.shields.io/badge/Holdout%20ROC--AUC-0.911%20(120%20Subjects)-00b4d8.svg)](#8-hybrid-ml-classifier--sprt-inspired-heuristic-evidence-accumulator)
 [![Audio DSP](https://img.shields.io/badge/Audio%20DSP-AV--VAD%20%2B%20FFT%20(%3C0.6ms)-9b5de5.svg)](#6-audio-visual-voice-intoxication-dsp-engine-pipelineaudio_extractorpy)
 [![Target FPS](https://img.shields.io/badge/Edge%20CPU-30--60%2B%20FPS-orange.svg)](#3-4-layer-subsystem-deep-dive--module-map)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -13,7 +13,7 @@
 > This `README.md` serves as the **Single Source of Truth (SSOT)** for teammates and AI coding assistants (Google Antigravity, Gemini, Claude, Cursor). It documents the complete 4-layer architecture, all 48 visual + 7 acoustic telemetry channels, the 10-phase cabin vibration hardening pipeline, the granular geometric/pose guards, the Audio-Visual Voice Activity Gated (AV-VAD) acoustic proxy engine, the Anti-Masking Divergence engine (`M_mask`), the SPRT-inspired heuristic temporal evidence accumulator, the TRIZ engineering matrix, and the Raspberry Pi 5 + ESP32 Hardware-in-the-Loop (HIL) deployment topology.
 
 > **⚠️ Regulatory & Clinical Candor Disclaimer:**  
-> This system is an **edge AI measurement and research framework**, not a clinically certified medical device or ISO 26262 certified production safety unit. While the ML model is cross-validated across 9,460 temporal windows (337 subjects), heuristic rule cutoffs represent physiological design targets. Camera-based oculomotor tracking reliably resolves impairment from `~0.05% BAC` upward; catching impairment down to India's strict `0.03% BAC` legal limit requires secondary multi-modal corroboration (vocal dysarthria + smart seatbelt/breath sensors).
+> This system is an **edge AI measurement and research framework**, not a clinically certified medical device or ISO 26262 certified production safety unit. While the ML model is evaluated across 22,822 temporal windows (120 subjects; 0.911 unseen subject holdout ROC-AUC), heuristic rule cutoffs represent physiological design targets. Camera-based oculomotor tracking reliably resolves impairment from `~0.05% BAC` upward; catching impairment down to India's strict `0.03% BAC` legal limit requires secondary multi-modal corroboration (vocal dysarthria + smart seatbelt/breath sensors).
 
 ---
 
@@ -97,7 +97,7 @@ flowchart TD
 
     subgraph L4["LAYER 4: CALIBRATION, HYBRID ML & BAYESIAN SAFETY INTERLOCK"]
         I --> J["9. Personal Baseline Calibrator\n30s Rolling Median Accumulator + Drunk Ingress Sanity Bounding"]
-        J --> K["10. Classifier & Bayesian SPRT\nHistGradientBoosting ML (0.922 AUC) + Leaky Log-Odds Integrator"]
+        J --> K["10. Classifier & Bayesian SPRT\nHistGradientBoosting ML (0.911 Holdout AUC) + Leaky Log-Odds Integrator"]
     end
 ```
 
@@ -305,12 +305,16 @@ If the driver's ingress medians violate any of these physiological limits, `ingr
 
 ### 8.1 Multi-Subject Machine Learning Pipeline (`train_baseline.py`)
 * **Model Architecture:** `HistGradientBoostingClassifier` (100–120 trees, `max_depth=4`, `learning_rate=0.05`, `l2_regularization=1.0`) wrapped in `CalibratedClassifierCV(method="sigmoid", cv=3)` for Platt probability scaling.
-* **Window Aggregation:** Summarizes 3D temporal window tensors (`N x frames x channels`) using **7 statistical descriptors per channel** (`mean`, `std`, `min`, `max`, `median`, `p10`, `p90`) plus subject-invariant baseline deltas (`_delta_base`), yielding **196 features** (Involuntary Model) or **339+ features** (All-Features Multimodal Model).
-* **Strict Subject-Grouped Validation (`StratifiedGroupKFold`):** Partitioned strictly by `subject_id` across **337 unique subjects (9,460 windows)** so frames of the same individual never appear in both training and validation splits.
-* **In-Fold Balancing & Youden's J Optimization:** Applies subject-aware majority downsampling (`1.25:1` cap) and subtle Gaussian minority augmentation (`sigma = 0.02 * std`), optimizing the decision threshold via **Youden's J statistic** (`J = Sensitivity + Specificity - 1`).
-* **Benchmark Performance:**
-  * **Involuntary-Only Model:** `0.876 ROC-AUC`, `78.7% Sensitivity`, `79.8% Specificity`.
-  * **All-Features Model:** `0.922 ROC-AUC`, `0.799 PR-AUC`, `82.2% Sensitivity`, `85.8% Specificity`.
+* **Window Aggregation:** Summarizes 3D temporal window tensors (`N x frames x channels`) using **7 statistical descriptors per channel** (`mean`, `std`, `min`, `max`, `median`, `p10`, `p90`), yielding **204 features** (Involuntary Model) or **396 features** (All-Features Multimodal Model), with `schema_version = "2.0"`.
+* **Strict Subject-Grouped Validation & Unseen Holdout (`StratifiedGroupKFold`):** Partitioned strictly by `subject_id` across **120 unique subjects (22,822 windows)**: fold 0 of a 5-fold `StratifiedGroupKFold` forms the untouched **24-subject holdout set (4,563 windows)**, while 5-fold `StratifiedGroupKFold` CV runs strictly on the remaining **96 development subjects (18,259 windows)**.
+* **Symmetric In-Fold Balancing & Youden's J Optimization:** Applies symmetric subject-stratified majority downsampling (`1.10:1` cap when imbalance exceeds `1.25:1`) and subtle Gaussian minority augmentation (`sigma = 0.02 * std`), optimizing the decision threshold via **Youden's J statistic** (`J = Sensitivity + Specificity - 1`).
+* **Benchmark Performance (Schema `2.0`, 22,822 Windows / 120 Subjects):**
+  * **Involuntary-Only Model (`models/involuntary_model.joblib`, 204 features):**
+    * *5-Fold Dev CV (96 subjects, 18,259 windows):* `0.7968 ROC-AUC`, `0.7965 PR-AUC`, `78.19% Sensitivity`, `71.25% Specificity`, optimal threshold `0.480`.
+    * *Unseen Holdout (24 subjects, 4,563 windows @ `th=0.480`):* `0.8723 ROC-AUC`, `0.9066 PR-AUC`, `89.20% Sensitivity`, `65.69% Specificity`.
+  * **All-Features Model (`models/all_features_model.joblib`, 396 features):**
+    * *5-Fold Dev CV (96 subjects, 18,259 windows):* `0.8999 ROC-AUC`, `0.9049 PR-AUC`, `86.96% Sensitivity`, `83.39% Specificity`, optimal threshold `0.470`.
+    * *Unseen Holdout (24 subjects, 4,563 windows @ `th=0.470`):* `0.9109 ROC-AUC`, `0.9360 PR-AUC`, `91.00% Sensitivity`, `73.05% Specificity`.
 
 ### 8.2 SPRT-Inspired Heuristic Temporal Evidence Accumulator (`pipeline/bayesian_filter.py`)
 Instead of triggering lockouts on single-frame spikes, the system accumulates temporal log-odds over time using an **SPRT-inspired heuristic temporal evidence accumulator (research prototype; not ISO 26262 certified)** outputting a temporal confidence index rather than a clinically calibrated probability:
@@ -368,8 +372,8 @@ $$\log \Lambda_t = \log \Lambda_{t-1} + \Delta L_{\text{heuristic}}(\text{risk}_
 ┌──────────────────────────────┐      ┌──────────────────────────────┐                     ▼
 │  PHASE 6: Edge HIL Prototype │ ◄─── │  PHASE 5: Audio-Visual Voice │ ◄─── ┌──────────────────────────────┐
 │  • Raspberry Pi 5 (30+ FPS)  │      │  • Lip-Gated AV-VAD Engine   │      │  PHASE 4: ML & Safety Latch  │
-│  • Sony PS3 Eye (60 FPS+Mic) │      │  • RAP Jitter, Shimmer, HNR  │      │  • 9,460 Windows (337 Subj.) │
-│  • ESP32 + Relay + OLED Rig  │      │  • Formant F2 Slurring Slope │      │  • 0.922 AUC + Wald SPRT     │
+│  • Sony PS3 Eye (60 FPS+Mic) │      │  • RAP Jitter, Shimmer, HNR  │      │  • 22,822 Windows (120 Subj) │
+│  • ESP32 + Relay + OLED Rig  │      │  • Formant F2 Slurring Slope │      │  • 0.911 Holdout AUC + SPRT  │
 └──────────────────────────────┘      └──────────────────────────────┘      └──────────────────────────────┘
 ```
 
@@ -449,7 +453,7 @@ python inspect_driver.py --capture
 
 # Run multi-subject StratifiedGroupKFold ML training benchmark
 python train_baseline.py --test-synthetic
-python train_baseline.py --data-dir ./training_data/ --output-model models/baseline_impairment_model.joblib
+python train_baseline.py --data-dir ./training_data/ --output-model models/involuntary_model.joblib --report-path models/report_involuntary.json
 ```
 
 ---
@@ -462,11 +466,14 @@ The_Overclocked/
 ├── main.py                        # Real-time DMS loop with kinematic stabilization, voice DSP, HUD & CSV export
 ├── inspect_driver.py              # CLI diagnostic inspector for static photos, live snapshots, and video clips
 ├── extract_video_features.py      # Batch forensic analyzer generating Section A/B text reports, CSVs & JSONs
-├── train_baseline.py              # Multi-subject StratifiedGroupKFold ML trainer (HistGradientBoosting, 0.922 AUC)
+├── train_baseline.py              # Multi-subject StratifiedGroupKFold ML trainer (HistGradientBoosting, 0.911 Holdout AUC)
 ├── requirements.txt               # Locked Python dependencies (opencv, mediapipe, numpy, scipy, scikit-learn, sounddevice, imageio-ffmpeg)
 ├── models/
 │   ├── face_landmarker.task       # MediaPipe 478-point + 10-iris model bundle (auto-downloaded if missing)
-│   └── baseline_impairment_model.joblib # Calibrated multi-subject ML classifier artifact
+│   ├── involuntary_model.joblib   # Calibrated involuntary-only ML classifier (204 features, schema 2.0)
+│   ├── all_features_model.joblib  # Calibrated multimodal ML classifier (396 features, schema 2.0)
+│   ├── report_involuntary.json    # 5-fold Dev CV + 24-subject Holdout metrics for involuntary_model.joblib
+│   └── report_all_features.json   # 5-fold Dev CV + 24-subject Holdout metrics for all_features_model.joblib
 ├── pipeline/
 │   ├── frame_capture.py           # Lock-free threaded video/camera capture with auto-exposure 0.75 & NIR detection
 │   ├── preprocessing.py           # ROI-localized 8x8 YUV CLAHE, piecewise Gamma LUTs & split-sunlight balancer

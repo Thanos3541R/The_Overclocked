@@ -364,7 +364,7 @@ class Visualizer:
             pnp_normalizer: PnPNormalizer instance for pose axes, or None.
             pnp_success: Optional bool flag indicating whether PnP solved successfully this frame.
             assessment: Optional ImpairmentAssessment for status banner.
-            bayesian_state: Optional BayesianState for ISO 26262 lockout status.
+            bayesian_state: Optional BayesianState for SPRT-inspired heuristic temporal evidence accumulator lockout status.
             calibration_progress: Optional baseline calibration progress (0.0 to 1.0).
             roi_bounds: Optional (x1, y1, x2, y2) bounding box of adaptive ROI crop.
             shift_vector: Optional (dx, dy) frame shift from kinematic stabilizer.
@@ -718,7 +718,7 @@ class Visualizer:
         bayesian_state=None,
         calibration_progress: Optional[float] = None,
     ) -> None:
-        """Draw top-center diagnostic classification and ISO 26262 Bayesian status banner."""
+        """Draw top-center diagnostic classification and SPRT-inspired heuristic temporal evidence accumulator status banner."""
         h, w = frame.shape[:2]
         if w < 300 or h < 80:
             return

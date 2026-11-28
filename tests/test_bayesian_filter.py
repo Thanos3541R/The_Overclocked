@@ -211,3 +211,28 @@ def test_min_update_interval_throttles_correlated_frames():
     assert d_reset.log_odds < d2.log_odds
     assert bf._last_evidence_timestamp == pytest.approx(2.1)
 
+
+def test_post_occlusion_gap_does_not_inflate_evidence_dt():
+    """Verify post-occlusion valid frame does not credit unobserved occlusion gap into evidence dt."""
+    bf = BayesianEvidenceAccumulator(min_update_interval_sec=0.5)
+    elevated = ImpairmentAssessment(
+        risk_score=85.0,
+        involuntary_risk_score=85.0,
+        classification="HIGH_RISK_INTOXICATED",
+    )
+    insufficient = ImpairmentAssessment(
+        risk_score=0.0,
+        involuntary_risk_score=0.0,
+        classification="INSUFFICIENT_DATA",
+    )
+
+    bf.update(elevated, timestamp=1.0)
+    lo_before = bf.log_odds
+
+    for t in (2.0, 3.5, 5.0):
+        bf.update(insufficient, timestamp=t)
+
+    bf.update(elevated, timestamp=5.033)
+    assert bf.log_odds > lo_before
+    assert (bf.log_odds - lo_before) < 0.20
+

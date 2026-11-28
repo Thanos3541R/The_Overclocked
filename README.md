@@ -1,8 +1,8 @@
 # The Overclocked: Oculomotor, Postural & Vocal Driver Monitoring System (DMS)
 
 [![Python 3.10–3.11](https://img.shields.io/badge/python-3.10%20%7C%203.11-blue.svg)](https://www.python.org/)
-[![Tests Passing](https://img.shields.io/badge/tests-337%20passed%20(100%25)-brightgreen.svg)](#15-verification--automated-test-suite-337-tests)
-[![ML ROC-AUC](https://img.shields.io/badge/ROC--AUC-0.922%20(337%20Subjects)-00b4d8.svg)](#8-hybrid-ml-classifier--wald-sprt-sequential-bayesian-filter)
+[![Tests Passing](https://img.shields.io/badge/tests-339%20passed%20(100%25)-brightgreen.svg)](#15-verification--automated-test-suite-339-tests)
+[![ML ROC-AUC](https://img.shields.io/badge/ROC--AUC-0.922%20(337%20Subjects)-00b4d8.svg)](#8-hybrid-ml-classifier--sprt-inspired-heuristic-evidence-accumulator)
 [![Audio DSP](https://img.shields.io/badge/Audio%20DSP-AV--VAD%20%2B%20FFT%20(%3C0.6ms)-9b5de5.svg)](#6-audio-visual-voice-intoxication-dsp-engine-pipelineaudio_extractorpy)
 [![Target FPS](https://img.shields.io/badge/Edge%20CPU-30--60%2B%20FPS-orange.svg)](#3-4-layer-subsystem-deep-dive--module-map)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
@@ -32,7 +32,7 @@
 12. [Hardware-in-the-Loop (HIL) Edge Deployment (Raspberry Pi 5 + ESP32)](#12-hardware-in-the-loop-hil-edge-deployment-raspberry-pi-5--esp32)
 13. [Installation, CLI Quick Start & Live HUD Controls](#13-installation-cli-quick-start--live-hud-controls)
 14. [Repository Directory Structure & AI Context Index](#14-repository-directory-structure--ai-context-index)
-15. [Verification & Automated Test Suite (337 Tests)](#15-verification--automated-test-suite-337-tests)
+15. [Verification & Automated Test Suite (339 Tests)](#15-verification--automated-test-suite-339-tests)
 16. [Ethics, Biometric Privacy & DPDPA Compliance](#16-ethics-biometric-privacy--dpdpa-compliance)
 
 ---
@@ -315,7 +315,7 @@ If the driver's ingress medians violate any of these physiological limits, `ingr
 ### 8.2 SPRT-Inspired Heuristic Temporal Evidence Accumulator (`pipeline/bayesian_filter.py`)
 Instead of triggering lockouts on single-frame spikes, the system accumulates temporal log-odds over time using an **SPRT-inspired heuristic temporal evidence accumulator (research prototype; not ISO 26262 certified)** outputting a temporal confidence index rather than a clinically calibrated probability:
 
-$$\log \Lambda_t = \log \Lambda_{t-1} + \log \left(\frac{P(\text{biomarkers}_t \mid H_{\text{Impaired}})}{P(\text{biomarkers}_t \mid H_{\text{Sober}})}\right) + \Delta \Lambda_{\text{audio}} - \lambda \cdot \Delta t$$
+$$\log \Lambda_t = \log \Lambda_{t-1} + \Delta L_{\text{heuristic}}(\text{risk}_t) \cdot \Delta t + \Delta \Lambda_{\text{audio}} - \lambda \cdot \Delta t$$
 
 * **Anti-Chattering Leaky Decay (`lambda = 2.0 log-odds/s`):** Absorbs transient tracking drops, sneezes, or glare frames without accumulating permanent false risk.
 * **Sustained Lockout Confirmation:** Starting from a conservative prior (`P_0 = 0.01`, `log_odds = -4.60`), the filter requires posterior probability **`P(Impaired) >= 0.999` sustained continuously for `>= 15.0 seconds`** before latching `lockout_confirmed = True`.
@@ -488,12 +488,12 @@ The_Overclocked/
 │   └── visualization.py           # Automotive cockpit split-screen dashboard, HUD telemetry panel, ROI overlay & voice status
 └── tests/
     ├── sample_driver_video.mp4    # Regression test video fixture
-    └── test_*.py                  # 21 automated test suites (337 unit, vibration-invariance, voice, HIL & integration tests)
+    └── test_*.py                  # 21 automated test suites (339 unit, vibration-invariance, voice, HIL & integration tests)
 ```
 
 ---
 
-## 15. Verification & Automated Test Suite (337 Tests)
+## 15. Verification & Automated Test Suite (339 Tests)
 
 Run the complete verification suite with a single command:
 

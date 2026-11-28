@@ -180,8 +180,12 @@ class ImpairmentClassifier:
                         logger.warning("[DMS Classifier] Disabling incompatible ML model: %s", schema_err)
                         self._ml_model = None
                         self._ml_feature_names = []
-            except ValueError:
-                raise
+            except ValueError as e:
+                if self.strict_schema:
+                    raise
+                logger.warning("[DMS Classifier] Failed to load ML model from %s: %s", model_path, e)
+                self._ml_model = None
+                self._ml_feature_names = []
             except Exception as e:
                 logger.warning("[DMS Classifier] Failed to load ML model from %s: %s", model_path, e)
 

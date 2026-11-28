@@ -114,6 +114,10 @@ class BayesianEvidenceAccumulator:
         if not self._lockout_armed:
             self._sustained_time_s = max(0.0, self._sustained_time_s - dt * 0.5)
 
+        if self._last_evidence_timestamp is not None:
+            self._last_evidence_timestamp = max(self._last_evidence_timestamp, float(timestamp))
+        self._last_decision = None
+
         current_p = self.posterior
         advisory = bool(current_p >= self.warning_threshold_prob)
         status = "SOBER"
@@ -239,7 +243,12 @@ class BayesianEvidenceAccumulator:
             self._last_timestamp = timestamp
             dt = 0.033
         else:
-            raw_dt = float(timestamp - self._last_evidence_timestamp)
+            ref_ts = (
+                self._last_evidence_timestamp
+                if self._last_timestamp is None
+                else max(self._last_evidence_timestamp, self._last_timestamp)
+            )
+            raw_dt = float(timestamp - ref_ts)
             self._last_timestamp = timestamp
             if raw_dt <= 0.0:
                 dt = 1e-4

@@ -335,7 +335,7 @@ def extract_video_features(video_path: str,
             assessment = classifier.evaluate_temporal_stream(features)
             classifications.append(assessment.classification)
 
-            # 6. Sequential Bayesian Evidence Accumulation (ISO 26262 ASIL-B/D)
+            # 6. SPRT-Inspired Heuristic Temporal Evidence Accumulator
             b_state = bayesian_filter.update(assessment, timestamp, features=features)
 
             if assessment.lockout_recommended:
@@ -409,7 +409,7 @@ def extract_video_features(video_path: str,
                 'voluntary_masking_score': round(assessment.voluntary_masking_score, 1),
                 'classification': assessment.classification,
                 'lockout_recommended': bool(assessment.lockout_recommended),
-                # ISO 26262 Bayesian Filter
+                # SPRT-Inspired Heuristic Temporal Evidence Accumulator
                 'bayesian_posterior': round(b_state.posterior_probability, 4),
                 'bayesian_sustained_s': round(b_state.sustained_high_confidence_s, 2),
                 'bayesian_lockout_confirmed': bool(b_state.lockout_confirmed),
@@ -607,7 +607,7 @@ def _generate_text_report(summary: Dict[str, Any], records: List[Dict[str, Any]]
     lines.append("-" * 85)
     lines.append(f"OVERALL CLASSIFICATION : {v['final_classification']}")
     lines.append(f"INSTANTANEOUS LOCKOUT  : {'TRIGGERED' if v['lockout_triggered'] else 'PERMISSIVE (NO LOCKOUT)'} ({v['lockout_trigger_frames']} frames, {v['lockout_trigger_pct']}%)")
-    lines.append(f"ISO 26262 BAYESIAN     : {'>>> SUSTAINED VEHICLE INTERLOCK LOCKOUT ARMED <<<' if v.get('bayesian_lockout_confirmed') else 'PERMISSIVE (Under Confirmation Horizon)'}")
+    lines.append(f"SPRT-INSPIRED HEURISTIC TEMPORAL EVIDENCE ACCUMULATOR: {'>>> SUSTAINED VEHICLE INTERLOCK LOCKOUT ARMED <<<' if v.get('bayesian_lockout_confirmed') else 'PERMISSIVE (Under Confirmation Horizon)'}")
     lines.append(f"Mean Involuntary Risk  : {v['mean_involuntary_risk_pct']}% (Peak: {v['max_involuntary_risk_pct']}%)")
     lines.append(f"Anti-Masking M_mask    : Mean {v['mean_masking_divergence_pct']}%, Peak {v['max_masking_divergence_pct']}% ({v['masking_detected_frames']} masking events)")
     lines.append("=" * 85)

@@ -790,7 +790,7 @@ def train_and_evaluate(
     test_idx = np.array([], dtype=int)
 
     if n_unique_subjects >= 5:
-        gss = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=42)
+        gss = GroupShuffleSplit(n_splits=1, test_size=0.20, random_state=random_state)
         cand_dev_idx, cand_test_idx = next(gss.split(X, y, groups=subjects))
         if len(np.unique(y[cand_dev_idx])) >= 2 and len(np.unique(y[cand_test_idx])) >= 2:
             has_holdout = True

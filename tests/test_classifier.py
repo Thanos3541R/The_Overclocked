@@ -221,6 +221,28 @@ class TestImpairmentClassifier:
         with pytest.raises(ValueError, match="schema_version mismatch"):
             clf_strict._validate_model_schema(["ear_avg_mean"], artifact_version="0.0-mismatch")
 
+    def test_non_strict_handles_joblib_load_value_error(self, tmp_path, monkeypatch, caplog):
+        """strict_schema=False handles ValueError from joblib.load gracefully; strict_schema=True re-raises."""
+        import logging
+        import joblib
+
+        bad_pickle = tmp_path / "corrupt.joblib"
+        bad_pickle.write_bytes(b"corrupt")
+
+        def fake_load(*args, **kwargs):
+            raise ValueError("incompatible pickle format")
+
+        monkeypatch.setattr(joblib, "load", fake_load)
+
+        with caplog.at_level(logging.WARNING):
+            clf = ImpairmentClassifier(model_path=str(bad_pickle), strict_schema=False)
+
+        assert clf._ml_model is None
+        assert any("Failed to load ML model" in rec.message for rec in caplog.records)
+
+        with pytest.raises(ValueError, match="incompatible pickle format"):
+            ImpairmentClassifier(model_path=str(bad_pickle), strict_schema=True)
+
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])

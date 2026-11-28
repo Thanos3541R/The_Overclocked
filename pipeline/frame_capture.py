@@ -225,6 +225,8 @@ class FrameCapture:
                 self._last_video_timestamp = self.last_frame_timestamp
             self.last_frame_is_new = True
             self._frame_count += 1
+            self._raw_frame_seq += 1
+            self._consumed_frame_seq += 1
             return frame
 
         with self._condition:
@@ -251,6 +253,11 @@ class FrameCapture:
     def frame_count(self) -> int:
         """Total frames read so far."""
         return self._frame_count
+
+    @property
+    def frame_id(self) -> int:
+        """Monotonic sequence ID of the most recently consumed frame."""
+        return self._consumed_frame_seq
 
     def is_open(self) -> bool:
         """Check if capture is still open."""

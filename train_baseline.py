@@ -1158,6 +1158,12 @@ def train_and_evaluate(
         holdout_test_metrics["holdout_subjects"] = holdout_subjects
         holdout_test_metrics["threshold"] = round(best_thresh, 3)
 
+    actual_model_type = (
+        f"CalibratedClassifierCV({type(base_final).__name__})"
+        if isinstance(final_model, CalibratedClassifierCV)
+        else type(final_model).__name__
+    )
+
     results = {
         "schema_version": MODEL_SCHEMA_VERSION,
         "n_samples": int(len(y)),
@@ -1165,7 +1171,7 @@ def train_and_evaluate(
         "n_features": int(X.shape[1]),
         "n_subjects": int(n_unique_subjects),
         "n_dev_subjects": int(len(unique_dev_subjects)),
-        "model_type": "CalibratedClassifierCV(XGBClassifier)" if (_HAVE_XGB and use_xgboost) else "CalibratedClassifierCV(HistGradientBoostingClassifier)",
+        "model_type": actual_model_type,
         "scale_pos_weight": computed_scale,
         "cv_metrics": cv_metrics,
         "oof_metrics": dict(cv_metrics),

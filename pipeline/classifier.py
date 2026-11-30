@@ -146,6 +146,7 @@ class ImpairmentClassifier:
         self._ml_eval_counter: int = 0
         self._last_ml_prob: Optional[float] = None
         self._last_open_ear: float = 0.30
+        self._low_open_ear_frames: int = 0
 
         if model_path is not None and os.path.exists(model_path):
             try:
@@ -277,6 +278,7 @@ class ImpairmentClassifier:
         self._last_ml_prob = None
         self._last_open_ear = 0.30
         self._consecutive_invalid_frames = 0
+        self._low_open_ear_frames = 0
 
     def _predict_ml_probability(self, features: FrameFeatures) -> Optional[float]:
         """Predict real-time impairment probability over rolling physical window using trained ML model."""
@@ -585,6 +587,11 @@ class ImpairmentClassifier:
             self._last_open_ear = float(features.ear_avg)
         in_blink_phase = blink_phase in ("closing", "closed", "opening")
         effective_ear = self._last_open_ear if in_blink_phase else float(features.ear_avg)
+        if not in_blink_phase and effective_ear < 0.25:
+            self._low_open_ear_frames += 1
+        else:
+            self._low_open_ear_frames = 0
+        sustained_ear_ok = (effective_ear >= 0.25) or (self._low_open_ear_frames < 3)
 
         marker_scores = {}
         indicators = []
@@ -978,7 +985,7 @@ class ImpairmentClassifier:
         catatonic_stupor = bool(catatonic_stare or catatonic_stare_detected or catatonic_stupor_score > 0.0)
         eff_v_up_thresh = 1.00 if getattr(self, "_effective_fps", self.fps) < 22.0 else 1.20
         physiologically_alert = bool(
-            effective_ear >= 0.25
+            sustained_ear_ok
             and features.perclos < 0.12
             and not features.microsleep_detected
             and not features.gen_detected

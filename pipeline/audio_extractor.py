@@ -879,6 +879,11 @@ class AudioIntoxicationExtractor:
                 and score >= 45.0
             )
 
+        # Reject unvoiced ambient/breath noise bursts (low HNR + low RMS)
+        if hnr_db < 3.0 and raw_rms < 0.05:
+            slurred = False
+            score = min(score, 20.0)
+
         result = AudioFeatures(
             audio_valid=True,
             voice_vad_active=True,

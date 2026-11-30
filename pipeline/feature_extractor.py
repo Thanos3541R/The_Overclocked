@@ -418,6 +418,8 @@ class FeatureExtractor:
         self._last_lip_active_time: float = -10.0
         self._vor_ratios: Deque[float] = deque(maxlen=30)
         self._iris_x_history: Deque[float] = deque(maxlen=max(int(2.0 * fps), 30))
+        self._head_speed_history: Deque[float] = deque(maxlen=3)  # 3-frame median rejects 1-frame PnP jitter
+        self._loc_consecutive_frames: int = 0
 
     def reset(self) -> None:
         """Clear rolling deques, histories, and previous-frame temporal tracking state.
@@ -493,6 +495,8 @@ class FeatureExtractor:
             self._nose_ratio_samples.clear()
             self._raw_ear_var_history.clear()
             self._highway_fixation_exempt = False
+            self._head_speed_history.clear()
+            self._loc_consecutive_frames = 0
             self._mar_history.clear()
             self._last_lip_active_time = -10.0
             self._vor_ratios.clear()
@@ -711,29 +715,44 @@ class FeatureExtractor:
         raw_dx = float(abs(iris_x - self._prev_iris_x))
         raw_dy = float(abs(iris_y - self._prev_iris_y))
 
-        # Binocular conjugate check:
-        # 1. Zero out if eyes move in strictly opposite directions.
-        # 2. If head is turned past 12 deg and one eye jumps much more than the other (foreshortened far eye),
-        #    use min(|dx_l|, |dx_r|) so far-eye corner compression does not create a fake saccade.
-        if (left_iris_x is not None and right_iris_x is not None and
+        self._head_speed_history.append(float(abs(head_vel_deg_s)))
+        med3_head_speed = float(np.median(self._head_speed_history)) if self._head_speed_history else 0.0
+
+        # Far-eye foreshortening clamp guard during head turns
+        far_eye_clamped = (
+            abs(head_yaw) > 10.0 and (
+                (left_iris_x is not None and abs(left_iris_x) > 0.78) or
+                (right_iris_x is not None and abs(right_iris_x) > 0.78)
+            )
+        )
+
+        # Binocular conjugate check (2.8x ratio allows natural near/far eye asymmetry on real saccades)
+        if far_eye_clamped:
+            effective_dx = 0.0
+        elif (left_iris_x is not None and right_iris_x is not None and
                 self._prev_left_iris_x is not None and self._prev_right_iris_x is not None):
             dx_l = left_iris_x - self._prev_left_iris_x
             dx_r = right_iris_x - self._prev_right_iris_x
             if (dx_l * dx_r) < -1e-4:
                 effective_dx = 0.0
-            elif abs(head_yaw) > 12.0 and max(abs(dx_l), abs(dx_r)) > 2.2 * min(abs(dx_l), abs(dx_r)):
+            elif max(abs(dx_l), abs(dx_r)) > 2.8 * min(abs(dx_l), abs(dx_r)):
                 effective_dx = float(min(abs(dx_l), abs(dx_r)))
             else:
                 effective_dx = raw_dx
         else:
             effective_dx = raw_dx
 
-        # Head-Motion / VOR Guard:
-        # Require physical 2D eye-socket translation (eye_socket_vel > 0.30) to confirm real head movement
-        # so stationary PnP Euler jitter never blocks real saccades!
-        is_head_moving = (
-            (eye_socket_vel > self.eye_socket_vel_threshold) or
-            (head_vel_deg_s > 15.0 and eye_socket_vel > 0.30)
+        # Signed VOR vs. Real Saccade Discrimination:
+        # 1. During active head rotation (3-frame median > 18 deg/s or current > 22 deg/s),
+        #    opposite-sign eye counter-rotation (d_head_yaw * d_iris_signed < 0) is VOR, not a saccade.
+        # 2. When head is still, single-frame PnP jitter or mild eye-socket shift (< 1.20)
+        #    must NOT suppress genuine conjugate saccades.
+        d_iris_signed = float(iris_x - self._prev_iris_x)
+        is_vor_opposite = (d_head_yaw * d_iris_signed) < 0.0
+        active_head_turn = (
+            (med3_head_speed > 18.0) or
+            (abs(head_vel_deg_s) > 22.0) or
+            (eye_socket_vel > max(1.20, self.eye_socket_vel_threshold))
         )
 
         if vibration_score > 0.2:
@@ -744,18 +763,22 @@ class FeatureExtractor:
             eff_saccade_deadzone_dx = self.saccade_subpixel_deadzone_dx
             eff_saccade_deadzone_hypot = self.saccade_subpixel_deadzone_hypot
 
-        if is_head_moving:
-            if effective_dx < max(self.saccade_head_motion_dx, eff_saccade_deadzone_dx, 0.085):
+        if far_eye_clamped or effective_dx < eff_saccade_deadzone_dx or np.hypot(raw_dx, raw_dy * 0.5) < eff_saccade_deadzone_hypot:
+            velocity = 0.0
+        elif active_head_turn:
+            if is_vor_opposite:
                 velocity = 0.0
             else:
                 dx_deg = effective_dx * self.saccade_deg_per_unit
-                velocity = max(0.0, (dx_deg / dt) - 0.85 * head_vel_deg_s)
+                net_vel = max(0.0, (dx_deg / dt) - abs(head_vel_deg_s))
+                velocity = net_vel if net_vel >= 60.0 else 0.0
         else:
-            if effective_dx < eff_saccade_deadzone_dx or np.hypot(raw_dx, raw_dy * 0.5) < eff_saccade_deadzone_hypot:
-                velocity = 0.0
+            dx_deg = effective_dx * self.saccade_deg_per_unit
+            raw_vel = dx_deg / dt
+            if is_vor_opposite and abs(head_vel_deg_s) > 6.0:
+                velocity = max(0.0, raw_vel - 0.75 * abs(head_vel_deg_s))
             else:
-                dx_deg = effective_dx * self.saccade_deg_per_unit
-                velocity = dx_deg / dt
+                velocity = raw_vel
 
         # Saccade detection with hysteresis
         if not self._in_saccade:
@@ -2332,12 +2355,15 @@ class FeatureExtractor:
                     (abs(features.left_iris_x) > 0.32 or abs(features.right_iris_x) > 0.32)
                     and (features.left_iris_x * features.right_iris_x) > 0.0
                 )
+                or abs(features.left_iris_x) > 0.78
+                or abs(features.right_iris_x) > 0.78
                 or abs(avg_iris_x) > 0.30
             ):
                 features.vergence_angle_deg = float(self._last_features.vergence_angle_deg)
                 features.lack_of_convergence = False
+                self._loc_consecutive_frames = 0
             else:
-                features.vergence_angle_deg, features.lack_of_convergence = \
+                features.vergence_angle_deg, raw_loc = \
                     self._compute_binocular_vergence(features.left_iris_x, features.right_iris_x)
 
                 if image_landmarks is not None:
@@ -2349,10 +2375,23 @@ class FeatureExtractor:
                                 self._baseline_vergence_deg = float(np.median(self._vergence_cal_samples))
 
                 features.vergence_angle_deg -= self._baseline_vergence_deg
-                if image_landmarks is not None and len(self._ear_history) <= 10:
-                    features.lack_of_convergence = False
+                rolling_head_speed = max(self._head_speed_history, default=0.0)
+                if rolling_head_speed > 20.0:
+                    raw_loc = False
                 else:
-                    features.lack_of_convergence = bool(features.vergence_angle_deg < self.loc_vergence_threshold_deg)
+                    raw_loc = bool(features.vergence_angle_deg < self.loc_vergence_threshold_deg)
+
+                if image_landmarks is not None and len(self._ear_history) <= 10:
+                    self._loc_consecutive_frames = 0
+                    features.lack_of_convergence = False
+                elif len(self._ear_history) > 10:
+                    if raw_loc:
+                        self._loc_consecutive_frames += 1
+                    else:
+                        self._loc_consecutive_frames = 0
+                    features.lack_of_convergence = (self._loc_consecutive_frames >= 3)
+                else:
+                    features.lack_of_convergence = bool(raw_loc)
 
             # 2. Vestibulo-Ocular Reflex (VOR) micro-compensation gain (PMC8997842)
             features.vor_gain = self._compute_vor_gain(
@@ -2441,6 +2480,9 @@ class FeatureExtractor:
                     frontalis_compensation_active=features.frontalis_compensation_active,
                     head_yaw=head_yaw,
                 )
+            if abs(head_yaw) > 12.0 or max(self._head_speed_history, default=0.0) > 15.0:
+                features.voluntary_eye_widening = False
+                features.frontalis_compensation_active = False
             features.deliberate_blink_suppression = \
                 self._compute_deliberate_blink_suppression(features.blink_detected, features.ear_avg, timestamp)
             features.stare_fixation_duration_s, features.compensatory_stare_active = \

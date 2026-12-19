@@ -19,6 +19,7 @@ import csv
 import logging
 import os
 import sys
+import threading
 import time
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ from pipeline.stabilizer import KinematicStabilizer
 from pipeline.classifier import ImpairmentClassifier
 from pipeline.bayesian_filter import BayesianEvidenceAccumulator
 from pipeline.hardware_bridge import HardwareBuzzerBridge
+from pipeline.pre_drive_check import PreDriveCheckConfig, PreDriveMicroCheck
 from utils.visualization import Visualizer
 
 
@@ -147,6 +149,29 @@ def parse_args() -> argparse.Namespace:
         default=0.5,
         help="Minimum interval in seconds between Bayesian evidence updates (default: 0.5)",
     )
+    parser.add_argument(
+        "--profile-path",
+        type=str,
+        default=None,
+        help="Optional JSON path to load/save verified sober personal calibration baselines across sessions",
+    )
+    parser.add_argument(
+        "--driver-id",
+        type=str,
+        default="default",
+        help="Driver identifier stored inside the persistent calibration profile (default: 'default')",
+    )
+    parser.add_argument(
+        "--hud-fps",
+        type=float,
+        default=15.0,
+        help="Target HUD dashboard render FPS for decoupled background rendering (<=0 renders every frame; default: 15.0)",
+    )
+    parser.add_argument(
+        "--pre-drive-check",
+        action="store_true",
+        help="Run the 6-7s active closed-loop intoxication micro-challenge (smooth pursuit + HGN + voice) before monitoring",
+    )
     return parser.parse_args()
 
 
@@ -165,6 +190,9 @@ class CSVLogger:
             "risk_score",
             "involuntary_risk_score",
             "voluntary_masking_score",
+            "intoxication_risk_score",
+            "drowsiness_risk_score",
+            "impairment_category",
             "classification",
             "lockout_recommended",
             "ml_probability",
@@ -188,6 +216,9 @@ class CSVLogger:
             row["risk_score"] = round(getattr(assessment, "risk_score", 0.0), 2)
             row["involuntary_risk_score"] = round(getattr(assessment, "involuntary_risk_score", 0.0), 2)
             row["voluntary_masking_score"] = round(getattr(assessment, "voluntary_masking_score", 0.0), 2)
+            row["intoxication_risk_score"] = round(getattr(assessment, "intoxication_risk_score", 0.0), 2)
+            row["drowsiness_risk_score"] = round(getattr(assessment, "drowsiness_risk_score", 0.0), 2)
+            row["impairment_category"] = getattr(assessment, "impairment_category", "ALERT")
             row["classification"] = getattr(assessment, "classification", "")
             row["lockout_recommended"] = getattr(assessment, "lockout_recommended", False)
             ml_prob = getattr(assessment, "ml_probability", None)
@@ -196,6 +227,9 @@ class CSVLogger:
             row["risk_score"] = 0.0
             row["involuntary_risk_score"] = 0.0
             row["voluntary_masking_score"] = 0.0
+            row["intoxication_risk_score"] = 0.0
+            row["drowsiness_risk_score"] = 0.0
+            row["impairment_category"] = "ALERT"
             row["classification"] = ""
             row["lockout_recommended"] = False
             row["ml_probability"] = ""
@@ -216,6 +250,79 @@ class CSVLogger:
         if not self._file.closed:
             self._file.flush()
             self._file.close()
+
+
+class AsyncFrameRenderer:
+    """Decoupled background HUD renderer with a single latest-frame overwrite slot.
+
+    Offloads CPU-heavy OpenCV dashboard compositing from the real-time perception loop
+    so frame processing never stalls on UI rendering. OpenCV ``cv2.imshow`` and
+    ``cv2.waitKey`` remain on the main thread for cross-platform GUI safety.
+    """
+
+    def __init__(self, visualizer: Any, target_fps: float = 15.0):
+        self._visualizer = visualizer
+        self._min_interval_s = (1.0 / float(target_fps)) if (target_fps and target_fps > 0.0) else 0.0
+        self._last_submit_t: float = 0.0
+        self._lock = threading.Lock()
+        self._work_event = threading.Event()
+        self._stop_event = threading.Event()
+        self._pending_kwargs: Optional[Dict[str, Any]] = None
+        self._latest_frame: Optional[np.ndarray] = None
+        self._latest_seq: int = 0
+        self._consumed_seq: int = 0
+        self.last_error: Optional[Exception] = None
+        self._thread = threading.Thread(target=self._worker_loop, name="dms-hud-renderer", daemon=True)
+        self._thread.start()
+
+    def submit(self, frame: np.ndarray, **render_kwargs: Any) -> bool:
+        """Submit latest frame/telemetry for background rendering (non-blocking, drops stale slot)."""
+        now = time.perf_counter()
+        if self._min_interval_s > 0.0 and (now - self._last_submit_t) < self._min_interval_s:
+            return False
+        self._last_submit_t = now
+        frame_copy = frame.copy() if frame.ndim == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+        payload = dict(render_kwargs)
+        payload["frame"] = frame_copy
+        with self._lock:
+            self._pending_kwargs = payload
+        self._work_event.set()
+        return True
+
+    def get_latest_frame(self) -> Optional[np.ndarray]:
+        """Return newest rendered dashboard frame if updated since last call, else None."""
+        with self._lock:
+            if self._latest_frame is None or self._latest_seq == self._consumed_seq:
+                return None
+            self._consumed_seq = self._latest_seq
+            return self._latest_frame
+
+    def _worker_loop(self) -> None:
+        while not self._stop_event.is_set():
+            if not self._work_event.wait(timeout=0.1):
+                continue
+            self._work_event.clear()
+            with self._lock:
+                payload = self._pending_kwargs
+                self._pending_kwargs = None
+            if payload is None:
+                continue
+            try:
+                viz_frame = payload.pop("frame")
+                rendered = self._visualizer.render_dashboard(viz_frame, **payload)
+                with self._lock:
+                    self._latest_frame = rendered
+                    self._latest_seq += 1
+            except Exception as exc:
+                self.last_error = exc
+                logger.warning("[AsyncFrameRenderer] Render error: %s", exc, exc_info=True)
+
+    def stop(self) -> None:
+        """Signal worker thread to exit and wait briefly for clean teardown."""
+        self._stop_event.set()
+        self._work_event.set()
+        if self._thread.is_alive():
+            self._thread.join(timeout=2.0)
 
 
 class StageLatencyProfiler:
@@ -441,6 +548,29 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
         min_update_interval_sec=args.evidence_interval,
     )
 
+    # Load persistent sober calibration profile across sessions if provided
+    profile_path = getattr(args, "profile_path", None)
+    driver_id = getattr(args, "driver_id", "default")
+    calibration_applied = False
+    if profile_path and os.path.exists(profile_path):
+        loaded_profile = calibrator.load_profile(profile_path)
+        if loaded_profile is not None:
+            calibrator.apply_to(extractor, classifier, pose_gate=pose_gate)
+            calibration_applied = True
+            print(
+                f"[DMS] Loaded persistent sober baseline profile: {profile_path} "
+                f"(EAR={loaded_profile.ear_baseline:.3f}, blink_up={loaded_profile.blink_upstroke_baseline:.2f})"
+            )
+
+    # Optional active 6-7s pre-drive closed-loop intoxication micro-challenge
+    pre_drive_check: Optional[PreDriveMicroCheck] = None
+    pre_drive_evaluated = False
+    if getattr(args, "pre_drive_check", False):
+        pre_drive_check = PreDriveMicroCheck(
+            PreDriveCheckConfig(enable_voice_phase=(audio_extractor is not None))
+        )
+        print("[DMS] Active pre-drive intoxication micro-challenge armed (smooth pursuit + HGN + voice).")
+
     profiler = StageLatencyProfiler(maxlen=300)
     last_audio_s = 0.0
     active_audio_ext = audio_extractor if audio_extractor is not None else getattr(extractor, "audio_extractor", None)
@@ -487,6 +617,12 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
             cv2.setMouseCallback("Driver Monitor", visualizer.handle_mouse_click)
         except cv2.error:
             pass
+
+    # Decouple CPU-heavy HUD rendering from the live camera perception loop
+    async_renderer: Optional[AsyncFrameRenderer] = None
+    hud_fps = float(getattr(args, "hud_fps", 15.0))
+    if not args.headless and not args.output_video and capture.is_camera and hud_fps > 0.0:
+        async_renderer = AsyncFrameRenderer(visualizer, target_fps=hud_fps)
 
     # CSV logger
     csv_logger: Optional[CSVLogger] = None
@@ -832,11 +968,35 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
             profiler.record("audio", last_audio_s)
             profiler.record("features", max(0.0, feat_elapsed - last_audio_s))
 
-            # ── Online Personal Baseline Auto-Calibration ──
+            # ── Online Personal Baseline Auto-Calibration (one-shot apply + optional profile save) ──
             if features.face_valid and not features.imu_gated:
-                calibrator.update(features)
-                if calibrator.is_calibrated:
+                if not calibrator.is_calibrated:
+                    calibrator.update(features)
+                if calibrator.is_calibrated and not calibration_applied:
                     calibrator.apply_to(extractor, classifier, pose_gate=pose_gate)
+                    calibration_applied = True
+                    if profile_path:
+                        calibrator.save_profile(profile_path, driver_id=driver_id)
+
+            # ── Active Pre-Drive Intoxication Micro-Challenge (if enabled) ──
+            if pre_drive_check is not None and not pre_drive_evaluated:
+                stimulus = pre_drive_check.update(timestamp, features)
+                if pre_drive_check.is_complete:
+                    pre_result = pre_drive_check.evaluate()
+                    pre_drive_check.apply_to_bayesian_filter(bayesian_filter, pre_result)
+                    pre_drive_evaluated = True
+                    print(f"[DMS] {pre_result.summary}")
+                elif not args.headless:
+                    try:
+                        stim_canvas = pre_drive_check.render_stimulus_overlay(frame, stimulus)
+                        cv2.imshow("Driver Monitor", stim_canvas)
+                        action = _poll_gui_events(wait_ms=1)
+                        if action == "quit":
+                            break
+                    except cv2.error as exc:
+                        print(f"[DMS] OpenCV GUI error: {exc}. Switching to headless mode.")
+                        args.headless = True
+                    continue
 
             t_ml_start = time.perf_counter()
             assessment = classifier.evaluate_temporal_stream(features)
@@ -894,43 +1054,68 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
 
             if not args.headless or args.output_video:
                 try:
-                    viz_frame = frame.copy() if len(frame.shape) == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
-                    display_frame = visualizer.render_dashboard(
-                        viz_frame,
-                        smooth_landmarks,
-                        features,
-                        normalizer,
-                        pnp_success=pnp_success,
-                        assessment=assessment,
-                        bayesian_state=bayesian_state,
-                        calibration_progress=calibrator.progress,
-                        roi_bounds=current_roi_bounds,
-                        shift_vector=(dx_cam, dy_cam),
-                        cam_fps=cam_fps,
-                        hil_connected=hil_bridge.connected,
-                    )
-                    if args.output_video:
-                        if video_writer is None:
-                            h_out, w_out = display_frame.shape[:2]
-                            video_writer_size = (w_out, h_out)
-                            fps_out = capture.fps if (capture.fps and capture.fps > 0) else 30.0
-                            fourcc = cv2.VideoWriter_fourcc(*'mp4v')
-                            video_writer = cv2.VideoWriter(args.output_video, fourcc, fps_out, video_writer_size)
-                        out_frame = (
-                            cv2.resize(display_frame, video_writer_size)
-                            if (display_frame.shape[1], display_frame.shape[0]) != video_writer_size
-                            else display_frame
+                    if async_renderer is not None and not args.output_video:
+                        async_renderer.submit(
+                            frame,
+                            landmarks=smooth_landmarks,
+                            features=features,
+                            pnp_normalizer=normalizer,
+                            pnp_success=pnp_success,
+                            assessment=assessment,
+                            bayesian_state=bayesian_state,
+                            calibration_progress=calibrator.progress,
+                            roi_bounds=current_roi_bounds,
+                            shift_vector=(dx_cam, dy_cam),
+                            cam_fps=cam_fps,
+                            hil_connected=hil_bridge.connected,
                         )
-                        video_writer.write(out_frame)
-
-                    if not args.headless:
-                        cv2.imshow("Driver Monitor", display_frame)
+                        latest_display = async_renderer.get_latest_frame()
+                        if latest_display is not None:
+                            cv2.imshow("Driver Monitor", latest_display)
                         action = _poll_gui_events(wait_ms=1)
                         if action == "quit":
                             break
                         elif action == "pause_toggle":
                             paused = True
                             prev_capture_frame_id = None
+                    else:
+                        viz_frame = frame.copy() if len(frame.shape) == 3 else cv2.cvtColor(frame, cv2.COLOR_GRAY2BGR)
+                        display_frame = visualizer.render_dashboard(
+                            viz_frame,
+                            smooth_landmarks,
+                            features,
+                            normalizer,
+                            pnp_success=pnp_success,
+                            assessment=assessment,
+                            bayesian_state=bayesian_state,
+                            calibration_progress=calibrator.progress,
+                            roi_bounds=current_roi_bounds,
+                            shift_vector=(dx_cam, dy_cam),
+                            cam_fps=cam_fps,
+                            hil_connected=hil_bridge.connected,
+                        )
+                        if args.output_video:
+                            if video_writer is None:
+                                h_out, w_out = display_frame.shape[:2]
+                                video_writer_size = (w_out, h_out)
+                                fps_out = capture.fps if (capture.fps and capture.fps > 0) else 30.0
+                                fourcc = cv2.VideoWriter_fourcc(*'mp4v')
+                                video_writer = cv2.VideoWriter(args.output_video, fourcc, fps_out, video_writer_size)
+                            out_frame = (
+                                cv2.resize(display_frame, video_writer_size)
+                                if (display_frame.shape[1], display_frame.shape[0]) != video_writer_size
+                                else display_frame
+                            )
+                            video_writer.write(out_frame)
+
+                        if not args.headless:
+                            cv2.imshow("Driver Monitor", display_frame)
+                            action = _poll_gui_events(wait_ms=1)
+                            if action == "quit":
+                                break
+                            elif action == "pause_toggle":
+                                paused = True
+                                prev_capture_frame_id = None
                 except cv2.error as exc:
                     print(f"[DMS] OpenCV GUI error: {exc}. Switching to headless mode.")
                     args.headless = True
@@ -941,6 +1126,8 @@ def run_pipeline(config: PipelineConfig, args: argparse.Namespace):
         logger.exception("[DMS] Unexpected error in pipeline loop: %s", exc)
         raise
     finally:
+        if async_renderer is not None:
+            async_renderer.stop()
         # 1. Close GUI window FIRST and pump waitKey(1) so OS window disappears immediately
         if not args.headless:
             try:

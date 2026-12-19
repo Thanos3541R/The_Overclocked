@@ -733,6 +733,7 @@ class Visualizer:
         state_str = getattr(assessment, "classification", "SOBER")
         bar_color = {
             "SOBER": (0, 180, 0),
+            "DROWSY_FATIGUED": (0, 210, 255),
             "MILD_IMPAIRMENT": (0, 165, 255),
             "HIGH_RISK_INTOXICATED": (0, 0, 220),
         }.get(state_str, (80, 80, 80))
@@ -987,6 +988,9 @@ class Visualizer:
         elif state_raw == "MILD_IMPAIRMENT":
             state_label = "MILD WARNING"
             accent = (0, 170, 255)
+        elif state_raw == "DROWSY_FATIGUED":
+            state_label = "DROWSY / FATIGUE"
+            accent = (0, 210, 255)
         elif state_raw == "INSUFFICIENT_DATA":
             state_label = "GATED / HOLD"
             accent = (140, 145, 155)

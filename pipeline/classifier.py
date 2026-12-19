@@ -73,6 +73,9 @@ class ImpairmentAssessment:
     throttle_state: int = ThrottleState.NORMAL
     reason: str = ""
     active_markers: List[str] = field(default_factory=list)
+    impairment_category: str = "ALERT"       # "ALERT", "DROWSY_FATIGUED", "INTOXICATION_SUSPECTED", "INSUFFICIENT_DATA"
+    intoxication_risk_score: float = 0.0     # Risk anchored strictly on alcohol-specific oculomotor/neuro/voice/ML markers
+    drowsiness_risk_score: float = 0.0       # Risk anchored on fatigue/sedation markers (PERCLOS, microsleep, slow blink, yawn)
 
 
 class ImpairmentClassifier:
@@ -578,6 +581,9 @@ class ImpairmentClassifier:
                 starter_lockout=StarterLockout.ALLOW,
                 throttle_state=ThrottleState.NORMAL,
                 reason=reason_msg,
+                impairment_category="INSUFFICIENT_DATA",
+                intoxication_risk_score=0.0,
+                drowsiness_risk_score=0.0,
             )
 
         self._consecutive_invalid_frames = 0
@@ -887,6 +893,28 @@ class ImpairmentClassifier:
         }
         inv_risk = sum(marker_scores[k] * inv_weights[k] for k in inv_weights)
 
+        # Intoxication-only involuntary sub-score (0% weight from PERCLOS/microsleep/yawning)
+        intox_only_weights = {
+            "gen": 0.34,
+            "pursuit_fragmentation": 0.30,
+            "lack_of_convergence": 0.20,
+            "blink_velocity": 0.10,
+            "gaze_tunneling": 0.06,
+        }
+        base_intox_risk = sum(marker_scores[k] * intox_only_weights[k] for k in intox_only_weights)
+
+        # Orthogonal drowsiness / fatigue score (kept separate from intoxication lockout authority)
+        yawn_bonus = 15.0 if getattr(features, "yawn_detected", False) else 0.0
+        drowsiness_risk = float(np.clip(
+            0.45 * marker_scores["perclos"]
+            + 0.35 * marker_scores["microsleep"]
+            + 0.20 * marker_scores["blink_velocity"]
+            + yawn_bonus,
+            0.0,
+            100.0,
+        ))
+        marker_scores["drowsiness_fatigue"] = round(drowsiness_risk, 1)
+
         # Autonomic corroboration bonus: only applied if base involuntary risk is already present (>= 20%)
         # Note on Seated Postural Sway: Without differential CAN-bus IMU subtraction of vehicle cabin
         # vibration and suspension harmonics (0.5-2.0 Hz), seated head sway cannot be distinguished from
@@ -1077,21 +1105,55 @@ class ImpairmentClassifier:
         vol_scores = [marker_scores[k] for k in vol_keys if marker_scores.get(k, 0.0) > 0]
         vol_masking = float(np.mean(vol_scores)) if vol_scores else 0.0
 
-        # Lockout Decision: Anchored on Section A Involuntary evidence + Anti-masking divergence
+        # Intoxication-specific evidence gate: require at least one alcohol-specific
+        # oculomotor/neurological/voice/anti-masking/ML marker before categorizing as intoxication.
+        intoxication_evidence_present = bool(
+            features.gen_detected
+            or features.lack_of_convergence
+            or features.pursuit_fragmentation_ratio > 0.15
+            or catatonic_stupor
+            or confirmed_anti_masking
+            or (features.masking_detected and not is_alert_desktop_gaze)
+            or self.ingress_impairment_detected
+            or getattr(features, "voice_slurred_detected", False)
+            or (ml_prob is not None and ml_prob >= 0.50)
+            or marker_scores.get("eyeball_tremor", 0.0) >= 30.0
+            or marker_scores.get("eyelid_tremor", 0.0) >= 30.0
+        )
+        pure_drowsiness_only = bool(
+            not intoxication_evidence_present
+            and (drowsiness_risk >= 30.0 or features.microsleep_detected or getattr(features, "yawn_detected", False))
+        )
+        if pure_drowsiness_only:
+            intoxication_risk = float(min(base_intox_risk, 18.0))
+            inv_risk = float(min(inv_risk, 22.0))
+        else:
+            intoxication_risk = float(np.clip(max(base_intox_risk, inv_risk), 0.0, 100.0))
+
+        # Lockout Decision: Anchored strictly on Intoxication-specific Section A evidence + Anti-masking divergence
         lockout_recommended = False
-        if inv_risk >= 50.0:
+        if pure_drowsiness_only:
+            classification = "DROWSY_FATIGUED" if (drowsiness_risk >= 45.0 or features.microsleep_detected) else "SOBER"
+            impairment_category = "DROWSY_FATIGUED" if drowsiness_risk >= 30.0 else "ALERT"
+            lockout_recommended = False
+            total_risk = inv_risk
+        elif inv_risk >= 50.0:
             classification = "HIGH_RISK_INTOXICATED"
+            impairment_category = "INTOXICATION_SUSPECTED"
             lockout_recommended = True
             total_risk = inv_risk
         elif features.masking_detected and inv_risk >= 40.0 and not is_alert_desktop_gaze:
             classification = "HIGH_RISK_INTOXICATED"
+            impairment_category = "INTOXICATION_SUSPECTED"
             lockout_recommended = True
             total_risk = max(inv_risk, masking_divergence)
         elif inv_risk >= 25.0 or (vol_masking >= 50.0 and inv_risk >= 22.0 and features.perclos > 0.08):
             classification = "MILD_IMPAIRMENT"
+            impairment_category = "INTOXICATION_SUSPECTED" if intoxication_evidence_present else "DROWSY_FATIGUED"
             total_risk = max(inv_risk, 25.0)
         else:
             classification = "SOBER"
+            impairment_category = "ALERT"
             total_risk = inv_risk
 
         total_risk = float(np.clip(total_risk, 0.0, 100.0))
@@ -1118,6 +1180,9 @@ class ImpairmentClassifier:
             throttle_state=ThrottleState.LIMITED if (lockout_recommended or classification in ("MILD_IMPAIRMENT", "HIGH_RISK_INTOXICATED")) else ThrottleState.NORMAL,
             reason=reason_str,
             active_markers=list(active_markers),
+            impairment_category=impairment_category,
+            intoxication_risk_score=round(intoxication_risk, 2),
+            drowsiness_risk_score=round(drowsiness_risk, 2),
         )
 
     @staticmethod

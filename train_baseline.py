@@ -337,6 +337,69 @@ def filter_involuntary_features(
     return X_2d[:, keep_indices], keep_names
 
 
+RGB_AND_VALIDITY_SHORTCUT_PREFIXES = (
+    "rppg_",
+    "flushing_",
+    "facial_flushing_",
+    "audio_valid_",
+    "voice_vad_active_",
+    "av_speech_gated_",
+    "mic_",
+    "audio_rms_",
+    "imu_gated_",
+)
+
+
+def filter_shortcut_features(
+    X_2d: np.ndarray,
+    feature_names: List[str],
+) -> Tuple[np.ndarray, List[str]]:
+    """Drop RGB lighting, rPPG, flushing, and validity-mask shortcut features.
+
+    Prevents tree models trained on heterogeneous video datasets from exploiting
+    lighting/compression confounders (such as ``rppg_valid_mean``) instead of
+    genuine oculomotor and acoustic intoxication biomarkers.
+    """
+    keep_indices = [
+        idx for idx, name in enumerate(feature_names)
+        if not name.startswith(RGB_AND_VALIDITY_SHORTCUT_PREFIXES)
+    ]
+    keep_names = [feature_names[idx] for idx in keep_indices]
+    return X_2d[:, keep_indices], keep_names
+
+
+def select_threshold_at_max_fpr(
+    y_true: np.ndarray,
+    probs: np.ndarray,
+    max_fpr: float = 0.05,
+) -> Dict[str, float]:
+    """Select the lowest probability threshold whose empirical FPR is <= ``max_fpr``."""
+    y_arr = np.asarray(y_true, dtype=int)
+    p_arr = np.asarray(probs, dtype=np.float64)
+    if len(np.unique(y_arr)) < 2:
+        return {"threshold": 0.5, "sensitivity": 0.0, "specificity": 1.0, "fpr": 0.0}
+
+    candidates = np.linspace(0.05, 0.99, 189)
+    best = None
+    for th in candidates:
+        preds = (p_arr >= th).astype(int)
+        tn, fp, fn, tp = confusion_matrix(y_arr, preds, labels=[0, 1]).ravel()
+        fpr = float(fp / max(1, fp + tn))
+        sens = float(tp / max(1, tp + fn))
+        spec = float(tn / max(1, tn + fp))
+        if fpr <= max_fpr + 1e-12:
+            if best is None or sens > best["sensitivity"]:
+                best = {
+                    "threshold": round(float(th), 4),
+                    "sensitivity": round(sens, 4),
+                    "specificity": round(spec, 4),
+                    "fpr": round(fpr, 4),
+                }
+    if best is None:
+        return {"threshold": 0.99, "sensitivity": 0.0, "specificity": 1.0, "fpr": 0.0}
+    return best
+
+
 def load_dataset_from_npz(
     npz_paths: List[str],
     target_frames: Optional[int] = None,
@@ -1001,6 +1064,12 @@ def train_and_evaluate(
     cv_metrics["n_samples"] = int(len(y_dev))
     cv_metrics["n_subjects"] = int(len(unique_dev_subjects))
     cv_metrics["n_splits"] = int(actual_splits)
+    cv_fpr_05 = select_threshold_at_max_fpr(y_dev, oof_probs, max_fpr=0.05)
+    cv_fpr_10 = select_threshold_at_max_fpr(y_dev, oof_probs, max_fpr=0.10)
+    cv_metrics["fpr_operating_points"] = {
+        "fpr_05": cv_fpr_05,
+        "fpr_10": cv_fpr_10,
+    }
     cv_metrics["optimal_threshold"] = {
         "threshold": round(best_thresh, 3),
         "f1_score": round(best_f1, 4),
@@ -1157,6 +1226,22 @@ def train_and_evaluate(
         holdout_test_metrics["n_subjects"] = int(len(holdout_subjects))
         holdout_test_metrics["holdout_subjects"] = holdout_subjects
         holdout_test_metrics["threshold"] = round(best_thresh, 3)
+        ho_at_05 = _compute_classification_metrics(y_test, test_probs, threshold=cv_fpr_05["threshold"])
+        ho_at_10 = _compute_classification_metrics(y_test, test_probs, threshold=cv_fpr_10["threshold"])
+        holdout_test_metrics["fpr_operating_points"] = {
+            "at_cv_fpr_05": {
+                "threshold": cv_fpr_05["threshold"],
+                "sensitivity": round(ho_at_05["sensitivity"], 4),
+                "specificity": round(ho_at_05["specificity"], 4),
+                "fpr": round(1.0 - ho_at_05["specificity"], 4),
+            },
+            "at_cv_fpr_10": {
+                "threshold": cv_fpr_10["threshold"],
+                "sensitivity": round(ho_at_10["sensitivity"], 4),
+                "specificity": round(ho_at_10["specificity"], 4),
+                "fpr": round(1.0 - ho_at_10["specificity"], 4),
+            },
+        }
 
     actual_model_type = (
         f"CalibratedClassifierCV({type(base_final).__name__})"
@@ -1194,6 +1279,19 @@ def main():
     parser.add_argument("--no-xgb", action="store_true", help="Force sklearn HistGradientBoosting over XGBoost")
     parser.add_argument("--involuntary-only", action="store_true", default=True, help="Restrict features to involuntary oculomotor and autonomic signals (default True)")
     parser.add_argument("--all-features", dest="involuntary_only", action="store_false", help="Include all voluntary posture and shortcut features")
+    parser.add_argument(
+        "--drop-rgb-shortcuts",
+        dest="drop_rgb_shortcuts",
+        action="store_true",
+        default=True,
+        help="Drop RGB lighting/rPPG/flushing/validity-mask shortcut features (default True)",
+    )
+    parser.add_argument(
+        "--keep-rgb-shortcuts",
+        dest="drop_rgb_shortcuts",
+        action="store_false",
+        help="Keep RGB rPPG/flushing/validity-mask features (legacy ablation mode)",
+    )
     parser.add_argument(
         "--paired-subject-deltas",
         action="store_true",
@@ -1246,6 +1344,10 @@ def main():
         X_2d, flat_feature_names = filter_involuntary_features(X_2d, flat_feature_names)
         print(f"Applied involuntary-only feature restriction: {X_2d.shape[1]} channels retained.")
 
+    if args.drop_rgb_shortcuts:
+        X_2d, flat_feature_names = filter_shortcut_features(X_2d, flat_feature_names)
+        print(f"Dropped RGB/rPPG/validity shortcut features: {X_2d.shape[1]} channels retained.")
+
     results, final_model = train_and_evaluate(
         X=X_2d,
         y=y,
@@ -1273,6 +1375,11 @@ def main():
     print(f"CV Balanced Acc:    {results['cv_metrics']['balanced_accuracy']*100:.2f}%")
     print(f"CV F1-Score:        {results['cv_metrics']['f1_score']:.4f}")
     print(f"CV Opt Threshold:   {results['cv_metrics']['optimal_threshold']['threshold']:.3f}")
+    if "fpr_operating_points" in results["cv_metrics"]:
+        f05 = results["cv_metrics"]["fpr_operating_points"]["fpr_05"]
+        f10 = results["cv_metrics"]["fpr_operating_points"]["fpr_10"]
+        print(f"CV Sens @ <=5% FPR: {f05['sensitivity']*100:.2f}% (th={f05['threshold']:.3f}, actual FPR={f05['fpr']*100:.2f}%)")
+        print(f"CV Sens @ <=10%FPR: {f10['sensitivity']*100:.2f}% (th={f10['threshold']:.3f}, actual FPR={f10['fpr']*100:.2f}%)")
     if results.get("holdout_test_metrics") is not None:
         hm = results["holdout_test_metrics"]
         print("--------------------------------------------------------")
@@ -1283,6 +1390,11 @@ def main():
         print(f"Holdout Specificity:{hm['specificity']*100:.2f}%")
         print(f"Holdout BalancedAcc:{hm['balanced_accuracy']*100:.2f}%")
         print(f"Holdout F1-Score:   {hm['f1_score']:.4f}")
+        if "fpr_operating_points" in hm:
+            h05 = hm["fpr_operating_points"]["at_cv_fpr_05"]
+            h10 = hm["fpr_operating_points"]["at_cv_fpr_10"]
+            print(f"Holdout @ CV-5% th: Sens={h05['sensitivity']*100:.2f}%, FPR={h05['fpr']*100:.2f}% (th={h05['threshold']:.3f})")
+            print(f"Holdout @ CV-10%th: Sens={h10['sensitivity']*100:.2f}%, FPR={h10['fpr']*100:.2f}% (th={h10['threshold']:.3f})")
     else:
         print("--------------------------------------------------------")
         print("HOLDOUT TEST RESULTS: None (insufficient subjects/classes for 80/20 split)")
@@ -1300,6 +1412,8 @@ def main():
             "model": final_model,
             "schema_version": MODEL_SCHEMA_VERSION,
             "feature_names": list(flat_feature_names),
+            "operating_threshold": float(results["cv_metrics"]["optimal_threshold"]["threshold"]),
+            "fpr_05_threshold": float(results["cv_metrics"]["fpr_operating_points"]["fpr_05"]["threshold"]),
             "results": results,
         },
         out_model_path,

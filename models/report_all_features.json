@@ -2,57 +2,85 @@
   "schema_version": "2.0",
   "n_samples": 22822,
   "n_dev_samples": 18259,
-  "n_features": 396,
+  "n_features": 340,
   "n_subjects": 120,
   "n_dev_subjects": 96,
   "model_type": "CalibratedClassifierCV(HistGradientBoostingClassifier)",
   "scale_pos_weight": 0.616555998229305,
   "cv_metrics": {
-    "roc_auc": 0.8999017714323635,
-    "pr_auc": 0.9048836697635232,
-    "sensitivity": 0.8695883134130146,
-    "specificity": 0.8338598506605399,
-    "f1_score": 0.8819251144832541,
-    "accuracy": 0.855961443671614,
-    "balanced_accuracy": 0.8517240820367773,
+    "roc_auc": 0.8952553307098365,
+    "pr_auc": 0.9299119345622211,
+    "sensitivity": 0.8183266932270916,
+    "specificity": 0.8243825387708213,
+    "f1_score": 0.8495014015900004,
+    "accuracy": 0.8206363984884166,
+    "balanced_accuracy": 0.8213546159989564,
     "n_samples": 18259,
     "n_subjects": 96,
     "n_splits": 5,
+    "fpr_operating_points": {
+      "fpr_05": {
+        "threshold": 0.73,
+        "sensitivity": 0.5818,
+        "specificity": 0.95,
+        "fpr": 0.05
+      },
+      "fpr_10": {
+        "threshold": 0.62,
+        "sensitivity": 0.7168,
+        "specificity": 0.9018,
+        "fpr": 0.0982
+      }
+    },
     "optimal_threshold": {
-      "threshold": 0.47,
-      "f1_score": 0.8879,
-      "balanced_accuracy": 0.853,
-      "sensitivity": 0.888,
-      "specificity": 0.8181
+      "threshold": 0.51,
+      "f1_score": 0.847,
+      "balanced_accuracy": 0.8216,
+      "sensitivity": 0.8104,
+      "specificity": 0.8329
     }
   },
   "oof_metrics": {
-    "roc_auc": 0.8999017714323635,
-    "pr_auc": 0.9048836697635232,
-    "sensitivity": 0.8695883134130146,
-    "specificity": 0.8338598506605399,
-    "f1_score": 0.8819251144832541,
-    "accuracy": 0.855961443671614,
-    "balanced_accuracy": 0.8517240820367773,
+    "roc_auc": 0.8952553307098365,
+    "pr_auc": 0.9299119345622211,
+    "sensitivity": 0.8183266932270916,
+    "specificity": 0.8243825387708213,
+    "f1_score": 0.8495014015900004,
+    "accuracy": 0.8206363984884166,
+    "balanced_accuracy": 0.8213546159989564,
     "n_samples": 18259,
     "n_subjects": 96,
     "n_splits": 5,
+    "fpr_operating_points": {
+      "fpr_05": {
+        "threshold": 0.73,
+        "sensitivity": 0.5818,
+        "specificity": 0.95,
+        "fpr": 0.05
+      },
+      "fpr_10": {
+        "threshold": 0.62,
+        "sensitivity": 0.7168,
+        "specificity": 0.9018,
+        "fpr": 0.0982
+      }
+    },
     "optimal_threshold": {
-      "threshold": 0.47,
-      "f1_score": 0.8879,
-      "balanced_accuracy": 0.853,
-      "sensitivity": 0.888,
-      "specificity": 0.8181
+      "threshold": 0.51,
+      "f1_score": 0.847,
+      "balanced_accuracy": 0.8216,
+      "sensitivity": 0.8104,
+      "specificity": 0.8329
     }
   },
   "holdout_test_metrics": {
-    "roc_auc": 0.910947838160268,
-    "pr_auc": 0.9360459401531525,
-    "sensitivity": 0.9100247963159759,
-    "specificity": 0.7304597701149426,
-    "f1_score": 0.8766422112267531,
-    "accuracy": 0.84155161078238,
-    "balanced_accuracy": 0.8202422832154592,
+    "roc_auc": 0.8986197124604541,
+    "pr_auc": 0.9220742730131137,
+    "sensitivity": 0.8869996457669146,
+    "specificity": 0.753448275862069,
+    "f1_score": 0.8700486448922863,
+    "accuracy": 0.8360727591496823,
+    "balanced_accuracy": 0.8202239608144918,
     "n_samples": 4563,
     "n_subjects": 24,
     "holdout_subjects": [
@@ -81,7 +109,21 @@
       "sober_person0064",
       "sober_person0071"
     ],
-    "threshold": 0.47
+    "threshold": 0.51,
+    "fpr_operating_points": {
+      "at_cv_fpr_05": {
+        "threshold": 0.73,
+        "sensitivity": 0.6936,
+        "specificity": 0.8902,
+        "fpr": 0.1098
+      },
+      "at_cv_fpr_10": {
+        "threshold": 0.62,
+        "sensitivity": 0.8112,
+        "specificity": 0.8259,
+        "fpr": 0.1741
+      }
+    }
   },
   "fold_metrics": [
     {
@@ -106,10 +148,10 @@
         "sober_person0062",
         "sober_person0069"
       ],
-      "roc_auc": 0.729371784891087,
-      "pr_auc": 0.7284649918570416,
-      "sensitivity": 0.8366533864541833,
-      "specificity": 0.6745689655172413
+      "roc_auc": 0.9247473706705744,
+      "pr_auc": 0.9558821522207313,
+      "sensitivity": 0.8189464364763169,
+      "specificity": 0.9073275862068966
     },
     {
       "fold": 2,
@@ -134,10 +176,10 @@
         "sober_person0063",
         "sober_person0067"
       ],
-      "roc_auc": 0.9738321854351832,
-      "pr_auc": 0.9856992133236977,
-      "sensitivity": 0.8689105403011514,
-      "specificity": 0.9705459770114943
+      "roc_auc": 0.9441191854250024,
+      "pr_auc": 0.9682863208801356,
+      "sensitivity": 0.8494242692648362,
+      "specificity": 0.9066091954022989
     },
     {
       "fold": 3,
@@ -163,10 +205,10 @@
         "sober_person0070",
         "sober_person0074"
       ],
-      "roc_auc": 0.964350844541231,
-      "pr_auc": 0.9773826664523786,
-      "sensitivity": 0.8969938107869142,
-      "specificity": 0.9072609633357297
+      "roc_auc": 0.9200226795853856,
+      "pr_auc": 0.9473312040724049,
+      "sensitivity": 0.8841732979664014,
+      "specificity": 0.790079079798706
     },
     {
       "fold": 4,
@@ -191,10 +233,10 @@
         "sober_person0061",
         "sober_person0073"
       ],
-      "roc_auc": 0.8752707139724192,
-      "pr_auc": 0.9151774917681617,
-      "sensitivity": 0.8768276473194506,
-      "specificity": 0.7042354630294329
+      "roc_auc": 0.8337529154729912,
+      "pr_auc": 0.8861542073707002,
+      "sensitivity": 0.8023925564909171,
+      "specificity": 0.6927494615936827
     },
     {
       "fold": 5,
@@ -220,92 +262,92 @@
         "sober_person0065",
         "sober_person0072"
       ],
-      "roc_auc": 0.9613066359205014,
-      "pr_auc": 0.974311167491704,
-      "sensitivity": 0.8685258964143426,
-      "specificity": 0.9126074498567335
+      "roc_auc": 0.8700574968511817,
+      "pr_auc": 0.9152436393510917,
+      "sensitivity": 0.7366091190792387,
+      "specificity": 0.8252148997134671
     }
   ],
   "top_features": [
     {
-      "feature": "rppg_valid_mean",
-      "importance": 0.024600000000000066
-    },
-    {
       "feature": "speech_pause_ratio_p10",
-      "importance": 0.013433333333333408
-    },
-    {
-      "feature": "rppg_valid_std",
-      "importance": 0.011866666666666692
+      "importance": 0.04080000000000006
     },
     {
       "feature": "eyeball_tremor_hz_window",
-      "importance": 0.006133333333333361
-    },
-    {
-      "feature": "rppg_pulse_bpm_p10",
-      "importance": 0.0033000000000000065
-    },
-    {
-      "feature": "blink_closing_velocity_max",
-      "importance": 0.002666666666666706
-    },
-    {
-      "feature": "formant_f2_slope_hz_ms_mean",
-      "importance": 0.0023000000000000798
-    },
-    {
-      "feature": "brow_eye_distance_ratio_min",
-      "importance": 0.0021333333333333573
-    },
-    {
-      "feature": "gaze_yaw_dispersion_min",
-      "importance": 0.002066666666666661
-    },
-    {
-      "feature": "right_iris_x_p90",
-      "importance": 0.001966666666666709
-    },
-    {
-      "feature": "head_pitch_min",
-      "importance": 0.0019333333333333425
-    },
-    {
-      "feature": "speech_pause_ratio_min",
-      "importance": 0.0019000000000000499
-    },
-    {
-      "feature": "gaze_yaw_dispersion_max",
-      "importance": 0.001700000000000072
-    },
-    {
-      "feature": "head_pitch_mean",
-      "importance": 0.001566666666666679
+      "importance": 0.01860000000000006
     },
     {
       "feature": "ear_right_min",
-      "importance": 0.0014666666666667643
+      "importance": 0.007966666666666641
+    },
+    {
+      "feature": "brow_eye_distance_ratio_min",
+      "importance": 0.004600000000000122
     },
     {
       "feature": "brow_eye_distance_ratio_median",
-      "importance": 0.0014666666666667272
+      "importance": 0.0031333333333334323
+    },
+    {
+      "feature": "gaze_yaw_dispersion_p10",
+      "importance": 0.002833333333333391
+    },
+    {
+      "feature": "speech_pause_ratio_std",
+      "importance": 0.0025333333333333505
+    },
+    {
+      "feature": "speech_pause_ratio_min",
+      "importance": 0.0025000000000000946
+    },
+    {
+      "feature": "head_pitch_mean",
+      "importance": 0.0023333333333333726
+    },
+    {
+      "feature": "left_iris_y_p90",
+      "importance": 0.002300000000000043
     },
     {
       "feature": "right_iris_x_p10",
-      "importance": 0.0014000000000000679
+      "importance": 0.002166666666666761
     },
     {
-      "feature": "right_iris_x_min",
-      "importance": 0.0014000000000000308
+      "feature": "right_iris_x_p90",
+      "importance": 0.0014666666666667643
+    },
+    {
+      "feature": "left_iris_y_median",
+      "importance": 0.0014666666666667272
+    },
+    {
+      "feature": "ear_left_max",
+      "importance": 0.001200000000000016
+    },
+    {
+      "feature": "brow_eye_distance_ratio_p90",
+      "importance": 0.0011333333333334306
+    },
+    {
+      "feature": "head_pitch_max",
+      "importance": 0.0010666666666667712
+    },
+    {
+      "feature": "head_pitch_min",
+      "importance": 0.0010666666666666973
     },
     {
       "feature": "head_pitch_p90",
-      "importance": 0.0012666666666667121
+      "importance": 0.001000000000000038
     },
     {
-      "feature": "brow_eye_distance_ratio_p10",
-      "importance": 0.0012666666666666753
+      "feature": "perclos_min",
+      "importance": 0.0008333333333334266
+    },
+    {
+      "feature": "formant_f2_slope_hz_ms_p90",
+      "importance": 0.0007666666666667302
     }
   ],
   "benchmark_mode": "REAL_DATA_INGEST",

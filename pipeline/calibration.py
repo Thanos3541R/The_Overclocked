@@ -13,11 +13,18 @@ Baseline metrics tracked:
   - resting_head_pitch / roll: median natural seating posture
 """
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import datetime, timezone
+import json
+import logging
+import os
 from typing import Any, Deque, Dict, List, Optional
 import numpy as np
 
 from pipeline.feature_extractor import FrameFeatures
+
+logger = logging.getLogger(__name__)
+PROFILE_SCHEMA_VERSION: str = "1.0"
 
 # ── Physiological Bounds for Alert Sober Adult Humans ──
 # Awake resting open EAR naturally sits between 0.25 and 0.38 (median ~0.28).
@@ -278,3 +285,106 @@ class PersonalBaselineCalibrator:
             pose_gate.pitch_offset = b.head_pitch_baseline
             pose_gate.yaw_offset = b.head_yaw_baseline
             pose_gate.roll_offset = b.head_roll_baseline
+
+    def save_profile(
+        self,
+        filepath: str,
+        driver_id: str = "default",
+        force: bool = False,
+    ) -> bool:
+        """Persist verified sober personal baselines to a JSON profile on disk.
+
+        Refuses to save if ``ingress_impairment_detected`` is True so an
+        intoxicated driver cannot overwrite a clean sober profile.
+
+        Returns:
+            True if profile was written, False if skipped/refused.
+        """
+        b = self.get_baselines()
+        if b.ingress_impairment_detected:
+            logger.warning(
+                "[Calibration] Refusing to save profile '%s': ingress impairment detected (%s)",
+                driver_id,
+                b.ingress_reason,
+            )
+            return False
+        if not force and not (self._is_calibrated or b.samples_collected >= 30):
+            logger.info(
+                "[Calibration] Skipping profile save for '%s': insufficient samples (%d)",
+                driver_id,
+                b.samples_collected,
+            )
+            return False
+
+        payload = {
+            "schema_version": PROFILE_SCHEMA_VERSION,
+            "driver_id": str(driver_id),
+            "saved_at": datetime.now(timezone.utc).isoformat(),
+            "baselines": asdict(b),
+        }
+        parent = os.path.dirname(os.path.abspath(filepath))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        tmp_path = f"{filepath}.tmp"
+        with open(tmp_path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2)
+        os.replace(tmp_path, filepath)
+        logger.info("[Calibration] Saved sober baseline profile for '%s' to %s", driver_id, filepath)
+        return True
+
+    def load_profile(self, filepath: str) -> Optional[PersonalBaselines]:
+        """Load a previously saved sober baseline profile from disk.
+
+        Validates physiological bounds and rejects any profile flagged with
+        ``ingress_impairment_detected=True``.
+        """
+        if not filepath or not os.path.exists(filepath):
+            return None
+        try:
+            with open(filepath, "r", encoding="utf-8") as fh:
+                payload = json.load(fh)
+            if not isinstance(payload, dict) or not isinstance(payload.get("baselines"), dict):
+                logger.warning("[Calibration] Invalid profile structure in %s", filepath)
+                return None
+
+            raw = payload["baselines"]
+            if bool(raw.get("ingress_impairment_detected", False)):
+                logger.warning("[Calibration] Rejecting poisoned profile in %s (ingress_impairment_detected=True)", filepath)
+                return None
+
+            ear_val = float(raw.get("ear_baseline", 0.28))
+            blink_val = float(raw.get("blink_upstroke_baseline", DEFAULT_BLINK_UP_VEL))
+            asym_val = float(raw.get("asymmetry_baseline", 0.0))
+            if not np.isfinite(ear_val) or not np.isfinite(blink_val) or not np.isfinite(asym_val):
+                logger.warning("[Calibration] Rejecting profile with non-finite baselines in %s", filepath)
+                return None
+
+            loaded = PersonalBaselines(
+                ear_baseline=float(np.clip(ear_val, PHYSIOLOGICAL_EAR_MIN, PHYSIOLOGICAL_EAR_MAX)),
+                mar_baseline=float(np.clip(float(raw.get("mar_baseline", 0.15)), 0.02, 0.45)),
+                blink_upstroke_baseline=float(np.clip(blink_val, PHYSIOLOGICAL_BLINK_UP_MIN, PHYSIOLOGICAL_BLINK_UP_MAX)),
+                flushing_baseline=float(np.clip(float(raw.get("flushing_baseline", 1.35)), 0.7, 2.5)),
+                asymmetry_baseline=float(np.clip(asym_val, 0.0, MAX_ALLOWABLE_ASYMMETRY)),
+                brow_ratio_baseline=float(max(0.0, float(raw.get("brow_ratio_baseline", 0.0)))),
+                head_pitch_baseline=float(np.clip(float(raw.get("head_pitch_baseline", 0.0)), -25.0, 25.0)),
+                head_roll_baseline=float(np.clip(float(raw.get("head_roll_baseline", 0.0)), -25.0, 25.0)),
+                head_yaw_baseline=float(np.clip(float(raw.get("head_yaw_baseline", 0.0)), -25.0, 25.0)),
+                is_calibrated=True,
+                samples_collected=int(max(self.min_samples, int(raw.get("samples_collected", self.min_samples)))),
+                duration_s=float(max(self.calibration_duration_sec, float(raw.get("duration_s", self.calibration_duration_sec)))),
+                ingress_impairment_detected=False,
+                ingress_reason="",
+            )
+            self._frozen_baselines = loaded
+            self._is_calibrated = True
+            logger.info(
+                "[Calibration] Loaded sober baseline profile '%s' from %s (EAR=%.3f, blink_up=%.2f)",
+                payload.get("driver_id", "default"),
+                filepath,
+                loaded.ear_baseline,
+                loaded.blink_upstroke_baseline,
+            )
+            return loaded
+        except Exception as exc:
+            logger.warning("[Calibration] Failed to load profile from %s: %s", filepath, exc)
+            return None

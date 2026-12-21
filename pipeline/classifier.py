@@ -143,7 +143,10 @@ class ImpairmentClassifier:
         self.model_path = model_path
         self._ml_model = None
         self._ml_feature_names: List[str] = []
+        self._ml_operating_threshold: float = 0.50
+        self._ml_fpr05_threshold: float = 0.75
         self._ml_frame_buffer: Deque[np.ndarray] = deque(maxlen=self._ml_buffer_len)
+        self._ml_timestamp_buffer: Deque[float] = deque(maxlen=self._ml_buffer_len)
         self._ml_feature_window = self._ml_frame_buffer
         self._ml_infer_stride: int = 5
         self._ml_eval_counter: int = 0
@@ -158,10 +161,14 @@ class ImpairmentClassifier:
                 if isinstance(data, dict):
                     self._ml_model = data.get("model", None)
                     self._ml_feature_names = list(data.get("feature_names", []))
+                    self._ml_operating_threshold = float(data.get("operating_threshold", 0.50))
+                    self._ml_fpr05_threshold = float(data.get("fpr_05_threshold", 0.75))
                     artifact_version = data.get("schema_version")
                 else:
                     self._ml_model = data
                     self._ml_feature_names = []
+                    self._ml_operating_threshold = 0.50
+                    self._ml_fpr05_threshold = 0.75
                     artifact_version = None
 
                 if self._ml_model is not None:
@@ -277,6 +284,7 @@ class ImpairmentClassifier:
         self.ingress_impairment_detected = False
         self.ingress_reason = ""
         self._ml_frame_buffer.clear()
+        self._ml_timestamp_buffer.clear()
         self._ml_eval_counter = 0
         self._last_ml_prob = None
         self._last_open_ear = 0.30
@@ -304,19 +312,40 @@ class ImpairmentClassifier:
             return self._last_ml_prob
 
         self._ml_frame_buffer.append(vec)
+        self._ml_timestamp_buffer.append(float(getattr(features, "timestamp", 0.0)))
         self._ml_eval_counter += 1
 
-        if len(self._ml_frame_buffer) >= self._ml_min_infer_len and (self._ml_eval_counter % self._ml_infer_stride == 0):
+        # Trigger ML inference once buffer spans >= 1.0s (or _ml_min_infer_len frames when timestamps absent)
+        ts_list = list(self._ml_timestamp_buffer)
+        buf_span_s = (ts_list[-1] - ts_list[0]) if (len(ts_list) >= 2 and ts_list[-1] > ts_list[0] > 0.0) else 0.0
+        has_enough_frames = (len(self._ml_frame_buffer) >= self._ml_min_infer_len) or (
+            len(self._ml_frame_buffer) >= 15 and buf_span_s >= 1.5
+        )
+        if has_enough_frames and (self._ml_eval_counter % self._ml_infer_stride == 0):
             try:
                 from train_baseline import compute_window_summary_features
                 from pipeline.training_buffer import TrainingBuffer
 
-                win_3d = np.array(self._ml_frame_buffer, dtype=np.float32)[None, :, :]
+                # Trim to physical window_sec duration so low-FPS webcams don't stretch a 3s window into 6s
+                frames_list = list(self._ml_frame_buffer)
+                if len(ts_list) == len(frames_list) and buf_span_s > self.window_sec + 0.15:
+                    cutoff_t = ts_list[-1] - self.window_sec
+                    start_idx = 0
+                    while start_idx < len(ts_list) - 12 and ts_list[start_idx] < cutoff_t:
+                        start_idx += 1
+                    frames_list = frames_list[start_idx:]
+                    ts_list = ts_list[start_idx:]
+
+                win_3d = np.array(frames_list, dtype=np.float32)[None, :, :]
+                ts_2d = np.array(ts_list, dtype=np.float64)[None, :] if len(ts_list) == len(frames_list) else None
                 if "saccade_latency_ms" in TrainingBuffer.EXTENDED_NUMERIC_NAMES:
                     saccade_idx = TrainingBuffer.EXTENDED_NUMERIC_NAMES.index("saccade_latency_ms")
                     win_3d[:, :, saccade_idx] = np.clip(win_3d[:, :, saccade_idx], 0.0, 10000.0)
                 feat_2d, summary_names = compute_window_summary_features(
-                    win_3d, TrainingBuffer.EXTENDED_FEATURE_NAMES, apply_subject_deltas=False
+                    win_3d,
+                    TrainingBuffer.EXTENDED_FEATURE_NAMES,
+                    apply_subject_deltas=False,
+                    timestamps=ts_2d,
                 )
 
                 feat_map = {fn: float(feat_2d[0, idx]) for idx, fn in enumerate(summary_names)}
@@ -802,7 +831,20 @@ class ImpairmentClassifier:
             marker_scores["voluntary_eye_widening"] = 0.0
 
         # 12. Deliberate Blink Suppression
-        if features.deliberate_blink_suppression:
+        # Suppress isolated blink-suppression noise when driver has alert open eyes, brisk
+        # blinks (or no sluggish blink yet), low PERCLOS, and no corroborating masking or
+        # oculomotor cues (normal focused screen/road viewing routinely produces 6-12s intervals).
+        suppress_blink_supp = (
+            effective_ear >= self.sober_ear * 0.90
+            and (features.blink_opening_velocity == 0.0 or features.blink_opening_velocity >= 1.35)
+            and features.perclos <= 0.10
+            and not features.gen_detected
+            and not features.lack_of_convergence
+            and not features.voluntary_eye_widening
+            and not features.frontalis_compensation_active
+            and not features.compensatory_stare_active
+        )
+        if features.deliberate_blink_suppression and not suppress_blink_supp:
             marker_scores["deliberate_blink_suppression"] = 70.0
             indicators.append("Deliberate blink suppression (prolonged inter-blink interval fighting droop)")
         else:
@@ -812,7 +854,7 @@ class ImpairmentClassifier:
         if features.compensatory_stare_active:
             marker_scores["compensatory_stare"] = 75.0
             indicators.append(f"Compensatory stare fixation ({features.stare_fixation_duration_s:.1f}s rigid unbroken gaze, σ_gaze<0.8°)")
-        elif features.stare_fixation_duration_s >= 6.0:
+        elif features.stare_fixation_duration_s >= 6.0 and not suppress_blink_supp:
             marker_scores["compensatory_stare"] = 35.0
             indicators.append(f"Prolonged staring fixation ({features.stare_fixation_duration_s:.1f}s)")
         else:
@@ -1053,7 +1095,7 @@ class ImpairmentClassifier:
                 inv_risk = float(np.clip((1.0 - ml_weight) * inv_risk + ml_weight * (ml_prob * 100.0), 0.0, 100.0))
                 if catatonic_stare_detected:
                     inv_risk = max(inv_risk, 0.85 * heuristic_risk, stupor_floor)
-                if ml_prob >= 0.50:
+                if ml_prob >= self._ml_operating_threshold:
                     indicators.append(f"Trained ML Classifier Probability: {ml_prob * 100:.1f}%")
 
         if confirmed_anti_masking:
@@ -1116,7 +1158,7 @@ class ImpairmentClassifier:
             or (features.masking_detected and not is_alert_desktop_gaze)
             or self.ingress_impairment_detected
             or getattr(features, "voice_slurred_detected", False)
-            or (ml_prob is not None and ml_prob >= 0.50)
+            or (ml_prob is not None and ml_prob >= self._ml_operating_threshold)
             or marker_scores.get("eyeball_tremor", 0.0) >= 30.0
             or marker_scores.get("eyelid_tremor", 0.0) >= 30.0
         )

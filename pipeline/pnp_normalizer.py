@@ -318,9 +318,12 @@ class PnPNormalizer:
             eye_mid = 0.5 * (eye_r + eye_l)
             horiz_asym = float((nose[0] - eye_mid[0]) / (0.5 * eye_dist))
             geom_yaw = float(np.clip(horiz_asym * 50.0, -75.0, 75.0))
-            if abs(cand_yaw - geom_yaw) > 15.0:
+            diff_yaw = abs(cand_yaw - geom_yaw)
+            if diff_yaw > 12.0:
+                # Smooth ramp from 0.0 at 12° to 0.70 at 30° eliminates discontinuous 10° single-frame yaw snaps
+                blend_alpha = float(np.clip((diff_yaw - 12.0) / 18.0, 0.0, 1.0)) * 0.70
                 old_yaw = cand_yaw
-                cand_yaw = 0.70 * geom_yaw + 0.30 * cand_yaw
+                cand_yaw = blend_alpha * geom_yaw + (1.0 - blend_alpha) * cand_yaw
                 # Apply yaw correction to R_eval and aligned_rvec so visualizer axes stay aligned
                 delta_y = np.radians(cand_yaw - old_yaw)
                 cy_c, sy_c = np.cos(delta_y), np.sin(delta_y)

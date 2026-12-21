@@ -376,3 +376,87 @@ class TestShortcutFilteringAndFPRCalibration:
         assert op5["threshold"] >= op10["threshold"]
         assert op5["sensitivity"] > 0.50
 
+
+class TestLiveTelemetryBugFixes:
+    """Regression tests for live webcam telemetry issues (FPS tremor scaling, yaw ramp, alert blink suppression)."""
+
+    def test_eyeball_tremor_hz_window_is_fps_invariant_with_timestamps(self):
+        from train_baseline import compute_window_summary_features
+        from pipeline.training_buffer import TrainingBuffer
+
+        feature_names = list(TrainingBuffer.EXTENDED_FEATURE_NAMES)
+        lx_idx = feature_names.index("left_iris_x")
+        rx_idx = feature_names.index("right_iris_x")
+
+        hz_by_fps = {}
+        for fps in (15.0, 30.0, 60.0):
+            n_frames = int(round(fps * 3.0))
+            t = np.arange(n_frames, dtype=np.float64) / fps
+            # 3.0 Hz triangle wave (constant slope with asymmetric vertex phase so diffs stay inside (0.001, 0.045))
+            phase = (3.0 * t + 0.01) % 1.0
+            osc = 0.025 * (4.0 * np.abs(phase - 0.5) - 1.0)
+            win = np.zeros((1, n_frames, len(feature_names)), dtype=np.float32)
+            win[0, :, lx_idx] = osc
+            win[0, :, rx_idx] = osc
+            f2, sn = compute_window_summary_features(win, feature_names, timestamps=t[None, :])
+            hz_by_fps[fps] = float(f2[0, sn.index("eyeball_tremor_hz_window")])
+
+        # Without timestamps, 15 FPS would inflate by 2x (~6 Hz) and 60 FPS would halve (~1.5 Hz).
+        # With timestamps, all three framerates must agree closely near 3.0 Hz.
+        for fps, val in hz_by_fps.items():
+            assert 2.4 <= val <= 3.6, f"Expected ~3.0 Hz at {fps} FPS, got {val:.2f} Hz"
+
+    def test_alert_sober_blink_suppression_does_not_inflate_voluntary_masking(self):
+        clf = ImpairmentClassifier(enable_ml_model=False)
+        # Alert sober screen viewer: 8s since last blink, open crisp eyes, brisk blink velocity
+        alert_feat = FrameFeatures(
+            timestamp=10.0,
+            face_valid=True,
+            ear_left=0.33,
+            ear_right=0.33,
+            ear_avg=0.33,
+            perclos=0.02,
+            blink_opening_velocity=1.80,
+            deliberate_blink_suppression=True,
+            stare_fixation_duration_s=7.0,
+        )
+        assess = clf.evaluate_temporal_stream(alert_feat)
+        assert assess.voluntary_masking_score == 0.0
+        assert assess.classification == "SOBER"
+
+        # True masking with sluggish blinks must STILL register deliberate_blink_suppression
+        masking_feat = FrameFeatures(
+            timestamp=11.0,
+            face_valid=True,
+            ear_left=0.33,
+            ear_right=0.33,
+            ear_avg=0.33,
+            perclos=0.05,
+            blink_opening_velocity=0.95,
+            deliberate_blink_suppression=True,
+        )
+        assess_mask = clf.evaluate_temporal_stream(masking_feat)
+        assert assess_mask.marker_scores["deliberate_blink_suppression"] == 70.0
+        assert assess_mask.voluntary_masking_score >= 70.0
+
+    def test_pnp_yaw_regularization_is_continuous_across_15deg_boundary(self):
+        from pipeline.pnp_normalizer import PnPNormalizer
+        from tests.test_pnp import make_frontal_face_landmarks
+
+        norm = PnPNormalizer(frame_width=1280, frame_height=720)
+        yaws = []
+        # Sweep nose horizontal offset smoothly across the geometric-vs-PnP regularization zone
+        for shift_px in np.linspace(0.0, 40.0, 41):
+            lm = make_frontal_face_landmarks(frame_width=1280, frame_height=720)
+            lm[4, 0] += float(shift_px)
+            norm.reset()
+            assert norm.solve_pose(lm)
+            euler = norm.get_euler_angles()
+            assert euler is not None
+            yaws.append(euler[1])
+
+        max_step = max(abs(b - a) for a, b in zip(yaws, yaws[1:]))
+        # Old hard cliff at 15° produced ~10° single-step jumps; smooth ramp stays gradual
+        assert max_step < 5.0, f"Discontinuous yaw snap detected: max_step={max_step:.2f}°"
+
+

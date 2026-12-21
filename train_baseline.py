@@ -96,6 +96,7 @@ def compute_window_summary_features(
     subjects: Optional[np.ndarray] = None,
     apply_subject_deltas: bool = False,
     valid_masks: Optional[np.ndarray] = None,
+    timestamps: Optional[np.ndarray] = None,
 ) -> Tuple[np.ndarray, List[str]]:
     """Transform 3D window tensors (N, window_frames, n_features) into 2D summary statistics.
 
@@ -248,7 +249,23 @@ def compute_window_summary_features(
             signs = np.sign(diffs)
             reversals = np.sum(adj_valid & ((signs[:, :-1] * signs[:, 1:]) < 0), axis=1)
             n_val_diffs = np.sum(valid_diff, axis=1)
-            est_dur_s = np.maximum(window_frames / 30.0, 0.4)
+            fallback_dur = max(window_frames / 30.0, 0.4)
+            if timestamps is not None:
+                ts_arr = np.asarray(timestamps, dtype=np.float64)
+                if ts_arr.ndim == 1:
+                    ts_arr = ts_arr[None, :]
+                if ts_arr.shape == (n_windows, window_frames):
+                    ts_valid = np.where(valid_masks & np.isfinite(ts_arr) & (ts_arr >= 0.0), ts_arr, np.nan)
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("ignore", category=RuntimeWarning)
+                        t_min = np.nanmin(ts_valid, axis=1)
+                        t_max = np.nanmax(ts_valid, axis=1)
+                    raw_dur = t_max - t_min
+                    est_dur_s = np.where(np.isfinite(raw_dur) & (raw_dur >= 0.4), raw_dur, fallback_dur)
+                else:
+                    est_dur_s = np.full(n_windows, fallback_dur, dtype=np.float64)
+            else:
+                est_dur_s = np.full(n_windows, fallback_dur, dtype=np.float64)
             hz = np.where(n_val_diffs >= 6, reversals / (2.0 * est_dur_s), 0.0)
             eyeball_tremor_col[:, 0] = np.round(hz, 2).astype(np.float32)
         extra_cols.append(eyeball_tremor_col)
@@ -405,7 +422,8 @@ def load_dataset_from_npz(
     target_frames: Optional[int] = None,
     clean_contaminated: bool = True,
     return_valid_masks: bool = False,
-) -> Union[Tuple[np.ndarray, np.ndarray, np.ndarray, List[str]], Tuple[np.ndarray, np.ndarray, np.ndarray, List[str], np.ndarray]]:
+    return_timestamps: bool = False,
+):
     """Load and concatenate training windows from multiple .npz archives.
 
     Handles heterogeneous archives with:
@@ -483,12 +501,19 @@ def load_dataset_from_npz(
                 if np.any(feats[:, :, ts_idx] > 0):
                     vm = vm & (feats[:, :, ts_idx] > 0)
 
+        ts_arc = None
+        if "timestamps" in data:
+            ts_cand = np.asarray(data["timestamps"], dtype=np.float64)
+            if ts_cand.shape == (feats.shape[0], feats.shape[1]):
+                ts_arc = ts_cand
+
         raw_archives.append({
             "features": feats,
             "subject_ids": subs,
             "labels": labs,
             "feature_names": fnames,
             "valid_masks": vm,
+            "timestamps": ts_arc,
         })
         for fn in fnames:
             if fn not in target_feature_names:
@@ -517,6 +542,7 @@ def load_dataset_from_npz(
 
     all_features = []
     all_valid_masks = []
+    all_timestamps = []
     all_subjects = []
     all_labels = []
     n_target_features = len(target_feature_names)
@@ -527,6 +553,7 @@ def load_dataset_from_npz(
         subs = arc["subject_ids"]
         labs = arc["labels"]
         vm = arc["valid_masks"]
+        ts_arc = arc.get("timestamps")
 
         if feats.ndim != 3 or feats.shape[0] == 0:
             continue
@@ -550,6 +577,10 @@ def load_dataset_from_npz(
             if win_frames <= 1:
                 aligned_feats = np.repeat(aligned_feats, target_frames, axis=1)
                 aligned_vm = np.repeat(vm, target_frames, axis=1)
+                if ts_arc is not None:
+                    aligned_ts = np.repeat(ts_arc, target_frames, axis=1)
+                else:
+                    aligned_ts = np.tile(np.arange(target_frames, dtype=np.float64) / 30.0, (n_win, 1))
             else:
                 from scipy.interpolate import interp1d
                 x_orig = np.linspace(0.0, 1.0, win_frames)
@@ -568,8 +599,18 @@ def load_dataset_from_npz(
                 aligned_vm = interp1d(
                     x_orig, vm.astype(np.float32), axis=1, kind="nearest", assume_sorted=True, fill_value="extrapolate"
                 )(x_target) >= 0.5
+                if ts_arc is not None:
+                    aligned_ts = interp1d(
+                        x_orig, ts_arc, axis=1, kind="linear", assume_sorted=True
+                    )(x_target).astype(np.float64)
+                else:
+                    aligned_ts = np.tile(np.arange(target_frames, dtype=np.float64) / 30.0, (n_win, 1))
         else:
             aligned_vm = vm
+            if ts_arc is not None:
+                aligned_ts = ts_arc
+            else:
+                aligned_ts = np.tile(np.arange(target_frames, dtype=np.float64) / 30.0, (n_win, 1))
 
         valid_win_mask = np.any(aligned_vm, axis=1)
         if not np.all(valid_win_mask):
@@ -577,6 +618,7 @@ def load_dataset_from_npz(
             print(f"[Dataset Quarantine] Dropped {n_dropped} completely invalid/all-gated windows.")
             aligned_feats = aligned_feats[valid_win_mask]
             aligned_vm = aligned_vm[valid_win_mask]
+            aligned_ts = aligned_ts[valid_win_mask]
             subs = subs[valid_win_mask]
             labs = labs[valid_win_mask]
         if len(aligned_feats) == 0:
@@ -584,6 +626,7 @@ def load_dataset_from_npz(
 
         all_features.append(aligned_feats)
         all_valid_masks.append(aligned_vm)
+        all_timestamps.append(aligned_ts)
         all_subjects.append(subs)
         all_labels.append(labs)
 
@@ -592,6 +635,7 @@ def load_dataset_from_npz(
 
     X_3d = np.concatenate(all_features, axis=0)
     valid_masks_out = np.concatenate(all_valid_masks, axis=0).astype(bool)
+    timestamps_out = np.concatenate(all_timestamps, axis=0).astype(np.float64)
     subjects = np.concatenate(all_subjects, axis=0)
     raw_labels = np.concatenate(all_labels, axis=0)
 
@@ -604,8 +648,12 @@ def load_dataset_from_npz(
         else:
             y[i] = 0
 
+    if return_valid_masks and return_timestamps:
+        return X_3d, y, subjects, target_feature_names, valid_masks_out, timestamps_out
     if return_valid_masks:
         return X_3d, y, subjects, target_feature_names, valid_masks_out
+    if return_timestamps:
+        return X_3d, y, subjects, target_feature_names, timestamps_out
     return X_3d, y, subjects, target_feature_names
 
 
@@ -1318,6 +1366,7 @@ def main():
         print("*" * 72 + "\n")
         X_3d, y, subjects, raw_feat_names = generate_synthetic_dataset(n_subjects=10, windows_per_subject=24, window_frames=90)
         valid_masks = np.ones((X_3d.shape[0], X_3d.shape[1]), dtype=bool)
+        timestamps = None
         benchmark_mode = "SYNTHETIC_SELF_TEST"
         empirical_validation = False
     else:
@@ -1328,15 +1377,20 @@ def main():
             print("Tip: Provide .npz feature archives via --data-dir, or use --test-synthetic to run the built-in self-test.")
             sys.exit(1)
         print(f"Found {len(npz_files)} feature archives. Loading...")
-        X_3d, y, subjects, raw_feat_names, valid_masks = load_dataset_from_npz(
-            npz_files, clean_contaminated=args.clean_contaminated, return_valid_masks=True
+        X_3d, y, subjects, raw_feat_names, valid_masks, timestamps = load_dataset_from_npz(
+            npz_files, clean_contaminated=args.clean_contaminated, return_valid_masks=True, return_timestamps=True
         )
         benchmark_mode = "REAL_DATA_INGEST"
         empirical_validation = True
 
     print(f"Aggregating 3D window tensors {X_3d.shape} into 2D summary statistics (7 per signal)...")
     X_2d, flat_feature_names = compute_window_summary_features(
-        X_3d, raw_feat_names, subjects=subjects, apply_subject_deltas=args.paired_subject_deltas, valid_masks=valid_masks
+        X_3d,
+        raw_feat_names,
+        subjects=subjects,
+        apply_subject_deltas=args.paired_subject_deltas,
+        valid_masks=valid_masks,
+        timestamps=timestamps,
     )
     print(f"Generated feature matrix: {X_2d.shape[0]} windows x {X_2d.shape[1]} summary features.")
 
